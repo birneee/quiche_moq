@@ -14,25 +14,25 @@ for [quiche](https://github.com/cloudflare/quiche), drafts 07 to 19, over WebTra
 ## Contents
 
 Protocol
-- [`moq_wire_primitives`](moq_wire_primitives): `no_std` varints, bounded strings, reader and writer
-- [`moq_wire`](moq_wire): encoding of MoQT messages, objects and streams, drafts 07 to 19
-- [`moq_core`](moq_core): sans-IO session state machine behind a small `Transport` trait, `no_std`
-- [`moq_loc`](moq_loc): typed LOC properties (codec config, timestamps, ...)
-- [`moq_object_cache`](moq_object_cache): caches reassembling and storing objects by location
+- [`moq_wire_primitives`](core/moq_wire_primitives): `no_std` varints, bounded strings, reader and writer
+- [`moq_wire`](core/moq_wire): encoding of MoQT messages, objects and streams, drafts 07 to 19
+- [`moq_core`](core/moq_core): sans-IO session state machine behind a small `Transport` trait, `no_std`
+- [`moq_loc`](core/moq_loc): typed LOC properties (codec config, timestamps, ...)
+- [`moq_object_cache`](core/moq_object_cache): caches reassembling and storing objects by location
 - [`moq_pacing`](moq_pacing): playback speed from buffer level
 
 Transports and runtimes
-- [`quiche_moq`](quiche_moq): `moq_core` on a quiche connection, examples in [`quiche_moq/examples`](quiche_moq/examples)
-- [`quiche_moq_webtransport_helper`](quiche_moq_webtransport_helper): QUIC, WebTransport and MoQ setup for mio endpoints
-- [`quiche_webtransport`](quiche_webtransport): WebTransport over HTTP/3 (draft 16) on quiche
-- [`moq_core_async`](moq_core_async): runtime-agnostic async API over `moq_core`
+- [`quiche_moq`](quiche/quiche_moq): `moq_core` on a quiche connection, examples in [`quiche_moq/examples`](quiche/quiche_moq/examples)
+- [`quiche_moq_webtransport_helper`](quiche/quiche_moq_webtransport_helper): QUIC, WebTransport and MoQ setup for mio endpoints
+- [`quiche_webtransport`](quiche/quiche_webtransport): WebTransport over HTTP/3 (draft 16) on quiche
+- [`moq_core_async`](core/moq_core_async): runtime-agnostic async API over `moq_core`
 - [`moq_tokio`](moq_tokio): async client and server on tokio and tokio-quiche
-- [`http_capsule`](http_capsule), [`short_buf`](short_buf), [`quiche_utils`](quiche_utils),
-  [`quiche_h3_utils`](quiche_h3_utils), [`quiche_endpoint_utils`](quiche_endpoint_utils): small helpers
+- [`http_capsule`](quiche/http_capsule), [`short_buf`](core/short_buf), [`quiche_utils`](quiche/quiche_utils),
+  [`quiche_h3_utils`](quiche/quiche_h3_utils), [`quiche_endpoint_utils`](quiche/quiche_endpoint_utils): small helpers
 
 Applications
-- [`moq_cli`](moq_cli): the `moq` node: publish, subscribe, relay and route tracks
-- [`moq_web`](moq_web): browser player on WebTransport and WebCodecs, Rust and WASM
+- [`moq_cli`](apps/moq_cli): the `moq` node: publish, subscribe, relay and route tracks
+- [`moq_web`](apps/moq_web): browser player on WebTransport and WebCodecs, Rust and WASM
 
 Testing
 - [`interop`](interop): [moq-interop-runner](https://github.com/englishm/moq-interop-runner) image and the

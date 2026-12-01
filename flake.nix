@@ -128,7 +128,7 @@
           # moq_web/dist as moq_web/make-dist builds it, without wasm-opt
           webPlayer = rustPlatform.buildRustPackage {
             pname = "moq_web";
-            version = (pkgs.lib.importTOML ./moq_web/Cargo.toml).package.version;
+            version = (pkgs.lib.importTOML ./apps/moq_web/Cargo.toml).package.version;
             inherit cargoLock;
             src = cargoSrc;
             nativeBuildInputs = [ wasmBindgenCli ];
@@ -142,7 +142,7 @@
             installPhase = ''
               runHook preInstall
               wasm-bindgen --target web --out-dir $out target/wasm32-unknown-unknown/release/moq_web.wasm
-              cp moq_web/index.html $out/
+              cp apps/moq_web/index.html $out/
               cp ${statsJs} $out/stats.min.js
               runHook postInstall
             '';
@@ -164,11 +164,11 @@
           };
         in
         {
-          packages.moq-cli = buildMember "moq-cli" "moq_cli";
-          packages.time-client-example = buildMember "time-client" "quiche_moq/examples/time-client";
-          packages.time-server-example = buildMember "time-server" "quiche_moq/examples/time-server";
-          packages.video-client-example = buildMember "video-client" "quiche_moq/examples/video-client";
-          packages.video-server-example = buildMember "video-server" "quiche_moq/examples/video-server";
+          packages.moq-cli = buildMember "moq-cli" "apps/moq_cli";
+          packages.time-client-example = buildMember "time-client" "quiche/quiche_moq/examples/time-client";
+          packages.time-server-example = buildMember "time-server" "quiche/quiche_moq/examples/time-server";
+          packages.video-client-example = buildMember "video-client" "quiche/quiche_moq/examples/video-client";
+          packages.video-server-example = buildMember "video-server" "quiche/quiche_moq/examples/video-server";
           packages.web-player = webPlayer;
           packages.default = self'.packages.moq-cli;
           packages.interop-image = interopImages.image;
