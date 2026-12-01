@@ -1,4 +1,5 @@
 use crate::prelude::*;
+use crate::AuthorizationToken;
 use crate::bytes::{FromBytes, ToBytes};
 use crate::control_message::subscribe::forward_state;
 use crate::control_message::{decode_request_id, encode_request_id, ControlMessage};
@@ -19,11 +20,13 @@ pub struct PublishMessage {
     pub expires: u64,
     pub largest_location: Option<Location>,
     pub track_properties: KeyValuePairs,
+    /// AUTHORIZATION TOKEN parameters, for the application to authorize the request
+    pub authorization_tokens: Vec<AuthorizationToken>,
 }
 
 impl PublishMessage {
     pub fn new(request_id: RequestId, namespace_trackname: NamespaceTrackname, track_alias: TrackAlias, track_properties: KeyValuePairs) -> Self {
-        Self { request_id, namespace_trackname, track_alias, forward: true, expires: 0, largest_location: None, track_properties }
+        Self { request_id, namespace_trackname, track_alias, forward: true, expires: 0, largest_location: None, track_properties, authorization_tokens: Vec::new() }
     }
 
     fn group_order(&self) -> Option<GroupOrder> {
@@ -69,6 +72,7 @@ impl ControlMessage for PublishMessage {
         if version.draft() <= 15 {
             properties_as_params(&self.track_properties, &mut params, version);
         }
+        AuthorizationToken::put(&self.authorization_tokens, &mut params, version)?;
         params.to_bytes(b, version)?;
         // Track Extensions in draft 16, Track Properties after
         if version.draft() >= 16 {
@@ -104,8 +108,7 @@ impl ControlMessage for PublishMessage {
         if version.draft() <= 15 {
             params_as_properties(&mut params, &mut message.track_properties, version)?;
         }
-        // TODO authorization, until then tokens are ignored
-        params.take_all_bytes(Param::AuthorizationToken);
+        message.authorization_tokens = AuthorizationToken::take(&mut params, version)?;
         params.finish(version)?;
         if version.draft() >= 16 {
             message.track_properties = KeyValuePairs::decode_to_end(b, version)?;

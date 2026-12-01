@@ -1,0 +1,15 @@
+[package]
+name = "moq_playback"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+description = "Playback timing for MoQ: an adaptive jitter buffer by LOC timestamps, and pacing by buffer level"
+readme = "README.md"
+repository.workspace = true
+keywords = ["moq", "quic", "media", "streaming", "webtransport"]
+
+[dependencies]
+moq_loc = { workspace = true }
+moq_wire = { workspace = true }
+# a clock that also runs in a browser
+web-time = { workspace = true }

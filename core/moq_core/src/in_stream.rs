@@ -36,8 +36,8 @@ impl SubgroupState {
 pub struct ObjectRead {
     pub location: moq_wire::Location,
     pub subgroup_id: u64,
-    /// the Subgroup header's
-    pub publisher_priority: u8,
+    /// the Subgroup header's, `None` for the track's default
+    pub publisher_priority: Option<u8>,
     /// The Subgroup holds the Group's largest Object (draft-ietf-moq-transport-18 §11.4.2).
     pub end_of_group: bool,
     pub header: ObjectHeader,
@@ -296,7 +296,7 @@ impl InStream {
                     "extension_headers_length": read.header.properties_len() as u64,
                     "extension_headers": read.header.properties_to_qlog(),
                     "object_payload_length": read.header.payload_len() as u64,
-                    "object_status": read.header.status().map(moq_wire::object::ObjectStatus::encode),
+                    "object_status": read.header.status().and_then(|status| status.encode(self.version).ok()),
                 }),
             }).ok();
         }

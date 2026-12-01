@@ -3,14 +3,16 @@ use hashbrown::HashMap;
 
 use alloc::collections::BTreeMap;
 use core::time::Duration;
-use moq_wire::{DEFAULT_SUBSCRIBER_PRIORITY, SubgroupLocation, Version};
-use moq_wire::range_filter::ObjectFilter;
+use moq_wire::property::{MAX_CACHE_DURATION, OBJECT_DELIVERY_TIMEOUT, SUBGROUP_DELIVERY_TIMEOUT};
+use moq_wire::{DEFAULT_SUBSCRIBER_PRIORITY, KeyValuePairs, SubgroupLocation, Version};
+use moq_wire::range_filter::{ObjectFilter, RangeFilters};
 
 use crate::error::{Error, Result};
 use crate::time::Timestamp;
 use crate::transport::object_urgency;
 
-/// The subscriber's OBJECT_DELIVERY_TIMEOUT and SUBGROUP_DELIVERY_TIMEOUT.
+/// An OBJECT_DELIVERY_TIMEOUT and a SUBGROUP_DELIVERY_TIMEOUT: the subscriber's, Message Parameters, or the
+/// publisher's, Track Properties. Zero is no timeout (draft-ietf-moq-transport-19 §8).
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct DeliveryTimeouts {
     pub(crate) object: Option<Duration>,
@@ -21,6 +23,23 @@ impl DeliveryTimeouts {
     /// From the milliseconds of the messages.
     pub(crate) fn from_millis(object: Option<u64>, subgroup: Option<u64>) -> Self {
         Self { object: object.map(Duration::from_millis), subgroup: subgroup.map(Duration::from_millis) }
+    }
+
+    /// The publisher's: Track Properties, or the Object Properties of a subgroup's first object, which override
+    /// the track's for that subgroup.
+    pub(crate) fn of_properties(properties: &KeyValuePairs) -> Self {
+        Self::from_millis(properties.get_varint(OBJECT_DELIVERY_TIMEOUT), properties.get_varint(SUBGROUP_DELIVERY_TIMEOUT))
+    }
+
+    /// Each timeout of `self` that is given, else the one of `other`.
+    fn or(self, other: Self) -> Self {
+        Self { object: self.object.or(other.object), subgroup: self.subgroup.or(other.subgroup) }
+    }
+
+    /// Of each timeout the smaller of the two that are set.
+    fn shorter(self, other: Self) -> Self {
+        let shorter = |a: Option<Duration>, b: Option<Duration>| [a, b].into_iter().flatten().filter(|timeout| !timeout.is_zero()).min();
+        Self { object: shorter(self.object, other.object), subgroup: shorter(self.subgroup, other.subgroup) }
     }
 }
 
@@ -46,61 +65,71 @@ pub struct OutTrack {
     /// Whether subgroup streams are scheduled incrementally (round-robin) with other
     /// streams at the same urgency level.
     pub(crate) incremental: bool,
-    /// OBJECT_DELIVERY_TIMEOUT from the SUBSCRIBE, checked against object receipt.
-    // TODO the publisher's own timeouts, as Track Property and on a subgroup's first object (draft-ietf-moq-transport-19 §8)
-    pub(crate) delivery_timeout: Option<Duration>,
-    /// SUBGROUP_DELIVERY_TIMEOUT from the SUBSCRIBE, draft 18 on: how long a FIN'd subgroup may take to be acked
-    pub(crate) subgroup_delivery_timeout: Option<Duration>,
-    /// Draft 18+ times a FIN'd subgroup by `subgroup_delivery_timeout`, before the delivery timeout keeps covering it
+    /// The subscriber's timeouts, from SUBSCRIBE, PUBLISH_OK or REQUEST_UPDATE.
+    subscriber_timeouts: DeliveryTimeouts,
+    /// The publisher's timeouts, Track Properties.
+    publisher_timeouts: DeliveryTimeouts,
+    /// Draft 18+ times a FIN'd subgroup by the SUBGROUP_DELIVERY_TIMEOUT, before the delivery timeout keeps covering it
     subgroup_timeouts: bool,
     /// MAX_CACHE_DURATION of the SUBSCRIBE_OK this track was accepted with.
     pub(crate) max_cache_duration: Option<Duration>,
-    /// The subscriber's Range Filters, objects not passing aren't sent
+    /// The subscriber's Range Filters as it sent them, a REQUEST_UPDATE replaces them by parameter type.
+    pub(crate) range_filters: RangeFilters,
+    /// What they select: objects not passing aren't sent.
     pub(crate) object_filter: ObjectFilter,
 }
 
 impl OutTrack {
-    /// Shortest of the timeouts that expire this track's streams, if any.
-    pub(crate) fn expiry_timeout(&self) -> Option<Duration> {
-        [self.delivery_timeout, self.max_cache_duration].into_iter().flatten().min()
+    /// The timeouts in effect for a subgroup whose first object gave `subgroup`'s, for a datagram none: of the
+    /// subscriber's and the publisher's the smaller, the publisher's being the subgroup's if given, else the
+    /// track's (draft-ietf-moq-transport-19 §8).
+    pub(crate) fn timeouts(&self, subgroup: DeliveryTimeouts) -> DeliveryTimeouts {
+        self.subscriber_timeouts.shorter(subgroup.or(self.publisher_timeouts))
+    }
+
+    /// Shortest of the timeouts that expire an object, if any: checked against its receipt.
+    pub(crate) fn expiry_timeout(&self, subgroup: DeliveryTimeouts) -> Option<Duration> {
+        [self.timeouts(subgroup).object, self.max_cache_duration].into_iter().flatten().min()
     }
 
     /// How long a FIN'd subgroup may take to be acked.
-    pub(crate) fn fin_timeout(&self) -> Option<Duration> {
-        if self.subgroup_timeouts { self.subgroup_delivery_timeout } else { self.expiry_timeout() }
+    pub(crate) fn fin_timeout(&self, subgroup: DeliveryTimeouts) -> Option<Duration> {
+        if self.subgroup_timeouts { self.timeouts(subgroup).subgroup } else { self.expiry_timeout(subgroup) }
     }
 
     /// Applies the timeouts a REQUEST_UPDATE or PUBLISH_OK names, the others stay.
     pub(crate) fn update_timeouts(&mut self, timeouts: DeliveryTimeouts) {
-        self.delivery_timeout = timeouts.object.or(self.delivery_timeout);
-        self.subgroup_delivery_timeout = timeouts.subgroup.or(self.subgroup_delivery_timeout);
+        self.subscriber_timeouts.object = timeouts.object.or(self.subscriber_timeouts.object);
+        self.subscriber_timeouts.subgroup = timeouts.subgroup.or(self.subscriber_timeouts.subgroup);
     }
 
     /// When an object received at `received_at` expires.
-    pub(crate) fn expiry_deadline(&self, received_at: Timestamp) -> Option<Timestamp> {
-        Some(received_at + self.expiry_timeout()?)
+    pub(crate) fn expiry_deadline(&self, subgroup: DeliveryTimeouts, received_at: Timestamp) -> Option<Timestamp> {
+        Some(received_at + self.expiry_timeout(subgroup)?)
     }
 
     /// `Error::ObjectExpired` if an object received at `received_at` already expired at `now`.
-    pub(crate) fn check_sendable(&self, received_at: Option<Timestamp>, now: Timestamp) -> Result<()> {
-        match received_at.and_then(|at| self.expiry_deadline(at)) {
+    pub(crate) fn check_sendable(&self, subgroup: DeliveryTimeouts, received_at: Option<Timestamp>, now: Timestamp) -> Result<()> {
+        match received_at.and_then(|at| self.expiry_deadline(subgroup, at)) {
             Some(deadline) if now > deadline => Err(Error::ObjectExpired),
             _ => Ok(()),
         }
     }
 
-    pub fn new(timeouts: DeliveryTimeouts, max_cache_duration: Option<Duration>, version: Version) -> Self {
+    /// For a subscriber with `timeouts` to a track of `track_properties`.
+    pub(crate) fn new(timeouts: DeliveryTimeouts, track_properties: &KeyValuePairs, version: Version) -> Self {
         Self {
+            subscriber_timeouts: timeouts,
+            publisher_timeouts: DeliveryTimeouts::of_properties(track_properties),
             open_streams: HashMap::default(),
             sent_up_to: BTreeMap::new(),
             streams_opened: 0,
             ended: false,
             urgency: object_urgency(DEFAULT_SUBSCRIBER_PRIORITY),
             incremental: false,
-            delivery_timeout: timeouts.object,
-            subgroup_delivery_timeout: timeouts.subgroup,
             subgroup_timeouts: version.draft() >= 18,
-            max_cache_duration,
+            max_cache_duration: track_properties.get_varint(MAX_CACHE_DURATION).map(Duration::from_millis),
+            range_filters: RangeFilters::default(),
             object_filter: ObjectFilter::default(),
         }
     }

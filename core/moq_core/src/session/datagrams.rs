@@ -22,15 +22,12 @@ pub struct OutgoingDatagram<'a> {
 impl<Q: DropQueue> MoqTransportSession<Q> {
     /// Sends `object` in one datagram on the subscription of `track_alias`.
     /// - [`Error::Done`]: it doesn't fit into a datagram or there is no room, it is dropped (§11.3)
-    /// - [`Error::Unimplemented`]: the draft or the transport has no datagrams
+    /// - [`Error::Unimplemented`]: the transport has no datagrams
     pub fn send_datagram_obj(&mut self, track_alias: TrackAlias, object: OutgoingDatagram<'_>, t: &mut impl Transport) -> Result<()> {
         let OutgoingDatagram { location, publisher_priority, end_of_group, status, properties, received_at, payload } = object;
         let version = self.effective_version();
-        if !ObjectDatagram::accepts(version) {
-            return Err(Error::Unimplemented);
-        }
         let track = self.out_tracks.get(&track_alias).filter(|track| !track.ended).ok_or(Error::TrackEnded)?;
-        track.check_sendable(received_at, self.now)?;
+        track.check_sendable(DeliveryTimeouts::default(), received_at, self.now)?;
         if !track.object_filter.passes(&FilteredObject { subgroup_id: None, object_id: location.object, publisher_priority, properties }) {
             return Err(Error::ObjectFiltered);
         }
@@ -64,7 +61,7 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
                         None => self.park_datagram(object, payload),
                     }
                 }
-                Err(moq_wire::Error::Unsupported(_)) => debug!("dropping a datagram, none in draft {}", version.draft()),
+                Err(moq_wire::Error::Unsupported(what)) => debug!("dropping a datagram: {what} is not supported"),
                 Err(e) => return self.close_session(SessionCloseCode::ProtocolViolation, &format!("malformed datagram: {e:?}"), t),
             }
         }

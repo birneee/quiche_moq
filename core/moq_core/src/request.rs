@@ -11,7 +11,7 @@ use crate::prelude::*;
 
 use moq_wire::control_message::subscribe::SubscribeMessage;
 use moq_wire::control_message::{FetchMessage, PublishMessage, PublishNamespaceMessage, PublishOkMessage, RequestUpdateMessage, SubscribeNamespaceMessage, SubscribeTracksMessage, TrackStatusMessage};
-use moq_wire::{Location, RequestId};
+use moq_wire::{GroupOrder, Location, RequestId};
 
 use crate::handles::{FetchResponse, NamespaceSubscription, Publication, Subscription, TracksSubscription};
 
@@ -93,7 +93,7 @@ pub enum PublishNamespace {}
 pub enum RequestUpdate {}
 /// TRACK_STATUS: accepting answers TRACK_STATUS_OK with what a SUBSCRIBE_OK would name.
 pub enum TrackStatus {}
-/// FETCH, from draft 15: accepting answers FETCH_OK and gives the stream to write its objects on.
+/// FETCH: accepting answers FETCH_OK and gives the stream to write its objects on.
 pub enum Fetch {}
 /// SUBSCRIBE_NAMESPACE, from draft 18: accepting answers REQUEST_OK and gives
 /// the subscription to send NAMESPACE and NAMESPACE_DONE on.
@@ -107,14 +107,25 @@ pub struct FetchOk {
     pub end_of_track: bool,
     /// the last Location plus one, its Object 0 the whole end group
     pub end_location: Location,
+    /// the order its Groups are sent in, see `FetchMessage::answered_group_order`
+    pub group_order: GroupOrder,
 }
 
 /// SUBSCRIBE_OK contents only the caller knows.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct SubscribeOk {
     pub largest_location: Option<Location>,
-    /// MAX_CACHE_DURATION in ms.
-    pub max_cache_duration: Option<u64>,
+    /// The Track Properties, e.g. MAX_CACHE_DURATION and the publisher's delivery timeouts, applied to what is
+    /// sent. A relay passes on the ones it received (draft-ietf-moq-transport-19 §2.5).
+    pub track_properties: moq_wire::KeyValuePairs,
+}
+
+impl SubscribeOk {
+    /// With a MAX_CACHE_DURATION of `ms` (draft-ietf-moq-transport-19 §12.3).
+    pub fn max_cache_duration(mut self, ms: u64) -> Self {
+        self.track_properties.insert(moq_wire::KeyValuePair::Varint(moq_wire::property::MAX_CACHE_DURATION, ms));
+        self
+    }
 }
 
 /// PUBLISH_OK contents only the caller knows, by default as if no parameter were sent.
@@ -172,8 +183,8 @@ impl RequestKind for SubscribeNamespace {
     type Accept = ();
     type Accepted<Q: DropQueue> = NamespaceSubscription<Q>;
 
-    fn accept<Q: DropQueue>(s: &mut MoqTransportSession<Q>, request_id: RequestId, _: SubscribeNamespaceMessage, _: (), t: &mut impl Transport, _: sealed::Token) -> NamespaceSubscription<Q> {
-        s.accept_subscribe_namespace(request_id, t)
+    fn accept<Q: DropQueue>(s: &mut MoqTransportSession<Q>, request_id: RequestId, cm: SubscribeNamespaceMessage, _: (), t: &mut impl Transport, _: sealed::Token) -> NamespaceSubscription<Q> {
+        s.accept_subscribe_namespace(request_id, cm, t)
     }
 }
 
@@ -213,8 +224,8 @@ impl RequestKind for Fetch {
     type Accept = FetchOk;
     type Accepted<Q: DropQueue> = FetchResponse<Q>;
 
-    fn accept<Q: DropQueue>(s: &mut MoqTransportSession<Q>, request_id: RequestId, m: FetchMessage, ok: FetchOk, t: &mut impl Transport, _: sealed::Token) -> FetchResponse<Q> {
-        s.accept_fetch(request_id, m, ok, t)
+    fn accept<Q: DropQueue>(s: &mut MoqTransportSession<Q>, request_id: RequestId, _: FetchMessage, ok: FetchOk, t: &mut impl Transport, _: sealed::Token) -> FetchResponse<Q> {
+        s.accept_fetch(request_id, ok, t)
     }
 }
 
@@ -256,6 +267,8 @@ pub(crate) enum DroppedKind {
     FetchResponse,
     /// end the SUBSCRIBE_NAMESPACE's or SUBSCRIBE_TRACKS's stream
     PrefixSubscription,
+    /// end our SUBSCRIBE_NAMESPACE or SUBSCRIBE_TRACKS
+    PrefixSubscribing,
 }
 
 /// Reports a dropped, unresolved value to the session that created it.

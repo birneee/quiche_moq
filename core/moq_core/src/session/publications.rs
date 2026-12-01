@@ -4,6 +4,24 @@ use super::*;
 use moq_wire::range_filter::FilteredObject;
 use moq_wire::DEFAULT_PUBLISHER_PRIORITY;
 use moq_wire::object::ObjectStatus;
+use moq_wire::control_message::SubscriptionDefaults;
+
+/// What a PUBLISH begins its subscription with.
+#[derive(Debug, Clone)]
+pub struct PublishOptions {
+    /// the Forward State (draft-ietf-moq-transport-18 §5.1)
+    pub forward: bool,
+    /// the track's, if it has Objects (§10.10)
+    pub largest_location: Option<Location>,
+    /// of the SUBSCRIBE_TRACKS it answers (§10.19.1): its priority, delivery timeouts and Range Filters apply
+    pub defaults: SubscriptionDefaults,
+}
+
+impl Default for PublishOptions {
+    fn default() -> Self {
+        Self { forward: true, largest_location: None, defaults: SubscriptionDefaults::default() }
+    }
+}
 
 /// An object's header for `send_obj_hdr`, `OutgoingObject::new` defaults the rest.
 #[derive(Clone, Copy, Debug)]
@@ -57,7 +75,6 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
         let version = self.effective_version();
         let Self { out_tracks, out_streams, earliest_deadline, now, .. } = self;
         let track = out_tracks.get_mut(&track_alias).filter(|track| !track.ended).ok_or(Error::TrackEnded)?;
-        track.check_sendable(received_at, *now)?;
         let Location { group: group_id, object: object_id } = location;
 
         if prior_object_id_gap > object_id {
@@ -93,6 +110,11 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
             .filter(|&(_, next)| next <= object_id)
             .max_by_key(|&(_, next)| next)
             .map(|(sid, _)| sid);
+        // the publisher's timeouts of the subgroup: of the stream it goes on, of another one open for it, else this
+        // is its first object (draft-ietf-moq-transport-19 §8)
+        let of_subgroup = continuing.or(open.first().copied()).and_then(|sid| out_streams.get(&sid)).map(|stream| stream.publisher_timeouts);
+        let publisher_timeouts = of_subgroup.unwrap_or_else(|| DeliveryTimeouts::of_properties(&ext));
+        track.check_sendable(publisher_timeouts, received_at, *now)?;
 
         let stream = match continuing.and_then(|sid| out_streams.get_mut(&sid)) {
             Some(stream) => stream,
@@ -105,13 +127,15 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
                 };
                 track.open_streams.entry(sg).or_default().push(stream_id);
                 track.streams_opened += 1;
-                t.set_stream_priority(stream_id, track.urgency, track.incremental);
-                out_streams.entry(stream_id).insert(OutStream::new(stream_id, track_alias, group_id, subgroup_id, publisher_priority, version, end_of_group)).into_mut()
+                t.set_stream_priority(stream_id, track.urgency, publisher_priority, track.incremental);
+                let mut stream = OutStream::new(stream_id, track_alias, group_id, subgroup_id, publisher_priority, version, end_of_group);
+                stream.publisher_timeouts = publisher_timeouts;
+                out_streams.entry(stream_id).insert(stream).into_mut()
             }
         };
         stream.send_obj_hdr(Some(object_id), size, status, &ext, received_at, t)?;
         track.note_sent(group_id, object_id);
-        if let Some(deadline) = received_at.and_then(|at| track.expiry_deadline(at)) {
+        if let Some(deadline) = received_at.and_then(|at| track.expiry_deadline(publisher_timeouts, at)) {
             *earliest_deadline = Some(earliest_deadline.map_or(deadline, |e| e.min(deadline)));
         }
         Ok(())
@@ -201,14 +225,18 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
         for stream_id in reset {
             self.forget_out_stream(track_alias, sg, stream_id);
         }
-        self.note_expiry(track_alias, self.now);
+        self.note_deadlines(track_alias, sg);
     }
 
-    /// Folds a stream expiry starting at `start` into `earliest_deadline`, so
-    /// `timeout()` wakes up for it without waiting for the next sweep.
-    fn note_expiry(&mut self, track_alias: TrackAlias, start: Timestamp) {
-        let Some(deadline) = self.out_tracks.get(&track_alias).and_then(|track| track.expiry_deadline(start)) else { return };
-        self.earliest_deadline = Some(self.earliest_deadline.map_or(deadline, |e| e.min(deadline)));
+    /// Folds the deadlines of the streams of `sg` into `earliest_deadline`, as the sweep in `handle` computes them,
+    /// so `timeout_at` wakes up for them without waiting for the next sweep.
+    fn note_deadlines(&mut self, track_alias: TrackAlias, sg: SubgroupLocation) {
+        let Some(track) = self.out_tracks.get(&track_alias) else { return };
+        let streams = track.open_streams.get(&sg).into_iter().flatten().filter_map(|stream_id| self.out_streams.get(stream_id));
+        let deadline = streams.filter_map(|s| s.deadline(track.expiry_timeout(s.publisher_timeouts), track.fin_timeout(s.publisher_timeouts))).min();
+        if let Some(deadline) = deadline {
+            self.earliest_deadline = Some(self.earliest_deadline.map_or(deadline, |e| e.min(deadline)));
+        }
     }
 
     /// Every Subgroup currently having an open outgoing stream (opened, not
@@ -247,35 +275,41 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
         let Some(track) = self.out_tracks.get_mut(&track_alias) else { return };
         track.urgency = urgency;
         track.incremental = incremental;
-        for &stream_id in track.open_streams.values().flatten() {
-            t.set_stream_priority(stream_id, urgency, incremental);
+        for stream in track.open_streams.values().flatten().filter_map(|stream_id| self.out_streams.get(stream_id)) {
+            t.set_stream_priority(stream.stream_id(), urgency, stream.publisher_priority(), incremental);
         }
     }
 
     pub fn subscription_delivery_timeout(&self, track_alias: TrackAlias) -> Option<Duration> {
-        self.out_tracks.get(&track_alias)?.delivery_timeout
+        self.out_tracks.get(&track_alias)?.timeouts(DeliveryTimeouts::default()).object
     }
 
-    /// PUBLISH, in Forward State `forward` (draft-ietf-moq-transport-18 §5.1), naming the track's
-    /// `largest_location` if it has Objects (§10.10).
+    /// PUBLISH, see `PublishOptions`.
     pub fn publish_track(
         &mut self,
         namespace_trackname: NamespaceTrackname,
         track_properties: KeyValuePairs,
-        forward: bool,
-        largest_location: Option<Location>,
+        options: PublishOptions,
         t: &mut impl Transport,
     ) -> Result<Publication<Q>> {
+        let defaults = options.defaults;
+        // validated on receipt of the SUBSCRIBE_TRACKS
+        let object_filter = self.object_filter(&defaults.range_filters).unwrap_or_default();
         let request_id = self.available_request_id()?;
         let track_alias = self.next_out_track_alias;
-        let cm = PublishMessage { forward, largest_location, ..PublishMessage::new(request_id, namespace_trackname, track_alias, track_properties) };
-        self.send_request(request_id, &ControlMessageEnum::Publish(cm.clone()), t)?;
+        let cm = PublishMessage { forward: options.forward, largest_location: options.largest_location, ..PublishMessage::new(request_id, namespace_trackname, track_alias, track_properties) };
+        self.send_request(request_id, &mut ControlMessageEnum::Publish(cm.clone()), t)?;
         self.next_request_id = self.next_request_id.next();
         self.next_out_track_alias.0 += 1;
         let version = self.effective_version();
-        self.out_tracks.insert(track_alias, OutTrack::new(DeliveryTimeouts::default(), None, version));
+        let mut track = OutTrack::new(DeliveryTimeouts::from_millis(defaults.object_delivery_timeout, defaults.subgroup_delivery_timeout), &cm.track_properties, version);
+        (track.range_filters, track.object_filter) = (defaults.range_filters, object_filter);
+        self.out_tracks.insert(track_alias, track);
         self.out_requests.insert(request_id, track_alias);
         self.pending_sent_publish.insert(request_id, cm);
+        if let Some(priority) = defaults.subscriber_priority {
+            self.set_out_track_priority(track_alias, priority, false, t);
+        }
         Ok(Publication { obligation: self.obligation(DroppedKind::Publication, request_id), track_alias })
     }
 

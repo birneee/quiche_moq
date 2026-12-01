@@ -1,0 +1,26 @@
+[package]
+name = "moq_noq"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+description = "MoQ over WebTransport on noq and tokio"
+readme = "README.md"
+repository.workspace = true
+keywords = ["moq", "quic", "media", "streaming", "webtransport"]
+
+[dependencies]
+moq_web_transport = { workspace = true, features = ["quinn_api"] }
+web-transport-noq = "0.5"
+
+[dev-dependencies]
+env_logger = { workspace = true }
+moq_clock = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[[example]]
+name = "noq_time_server"
+path = "examples/time_server.rs"
+
+[[example]]
+name = "noq_time_client"
+path = "examples/time_client.rs"

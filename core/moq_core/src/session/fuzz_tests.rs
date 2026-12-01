@@ -54,7 +54,7 @@ fn structured_message(rng: &mut Rng, version: Version) -> Option<Vec<u8>> {
     let joining_request_id = RequestId(rng.below(4));
     let cm = match rng.below(17) {
         0 => ControlMessageEnum::Subscribe(subscribe),
-        1 => ControlMessageEnum::SubscribeOk(SubscribeOkMessage::new(request_id, track_alias, Some(location), None)),
+        1 => ControlMessageEnum::SubscribeOk(SubscribeOkMessage::new(request_id, track_alias, Some(location), KeyValuePairs::new())),
         2 => ControlMessageEnum::RequestError(RequestErrorMessage::new(request_id, RequestErrorCode::from(rng.below(4))).with_track_alias(Some(track_alias))),
         3 => ControlMessageEnum::PublishDone(PublishDoneMessage::new(request_id, PublishDoneStatus::from(rng.below(4)), rng.below(3))),
         4 => ControlMessageEnum::Unsubscribe(UnsubscribeMessage { request_id }),
@@ -65,7 +65,7 @@ fn structured_message(rng: &mut Rng, version: Version) -> Option<Vec<u8>> {
         9 => ControlMessageEnum::PublishOk(PublishOkMessage::new(request_id)),
         10 => ControlMessageEnum::PublishNamespace(PublishNamespaceMessage::new(Some(request_id), namespace)),
         11 => ControlMessageEnum::PublishNamespaceDone(PublishNamespaceDoneMessage::new(request_id, namespace)),
-        12 => ControlMessageEnum::TrackStatus(TrackStatusMessage { request_id: Some(request_id), namespace_trackname: nt }),
+        12 => ControlMessageEnum::TrackStatus(TrackStatusMessage { request_id: Some(request_id), namespace_trackname: nt, authorization_tokens: Vec::new() }),
         13 => ControlMessageEnum::Fetch(FetchMessage::new(request_id, FetchKind::Standalone { namespace_trackname: nt, range: FetchRange { start: location, end: Location { group: location.group + 1, object: 0 } } })),
         14 => ControlMessageEnum::Fetch(FetchMessage::new(request_id, FetchKind::RelativeJoining { joining_request_id, groups_before: rng.below(3) })),
         15 => ControlMessageEnum::FetchCancel(FetchCancelMessage { request_id }),

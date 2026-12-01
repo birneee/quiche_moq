@@ -1,0 +1,33 @@
+[package]
+name = "moq_web_transport"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+description = "moq_core over any web-transport-trait session: quinn, quiche, browser, ..."
+readme = "README.md"
+repository.workspace = true
+keywords = ["moq", "quic", "media", "streaming", "webtransport"]
+
+[features]
+# the `tokio` module: sessions driven by tokio tasks
+tokio = ["dep:tokio"]
+# the `quinn_api!` macro
+quinn_api = ["tokio", "dep:rustls-pki-types", "dep:url"]
+
+[dependencies]
+bytes = { workspace = true }
+futures = { workspace = true }
+moq_core = { workspace = true }
+moq_core_async = { workspace = true }
+tokio = { workspace = true, optional = true }
+rustls-pki-types = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+log = { workspace = true }
+web-transport-trait = { workspace = true }
+
+[dev-dependencies]
+env_logger = { workspace = true }
+moq_clock = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+url = { workspace = true }
+web-transport-quinn = { workspace = true }

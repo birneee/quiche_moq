@@ -1,0 +1,21 @@
+[package]
+name = "moq_uniffi"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+description = "Python and Kotlin bindings of moq_quinn by UniFFI"
+readme = "README.md"
+repository.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "uniffi-bindgen.rs"
+
+[dependencies]
+moq_quinn = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+uniffi = { version = "0.33", features = ["cli"] }

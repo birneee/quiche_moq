@@ -1,0 +1,21 @@
+[package]
+name = "moq_wasm"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+description = "MoQ over the browser's WebTransport"
+readme = "README.md"
+repository.workspace = true
+keywords = ["moq", "media", "streaming", "webtransport", "wasm"]
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+moq_core = { workspace = true }
+moq_core_async = { workspace = true }
+moq_web_transport = { workspace = true }
+url = { workspace = true }
+wasm-bindgen-futures = "0.4"
+web-transport-wasm = "0.8"
+
+[target.'cfg(target_family = "wasm")'.dev-dependencies]
+moq_clock = { workspace = true }
+wasm-bindgen-test = "0.3"

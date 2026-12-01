@@ -10,7 +10,7 @@ use crate::out_track::{DeliveryTimeouts, OutTrack};
 use crate::padding_stream::OutPaddingStream;
 use crate::pending_subscribe::PendingSubscribe;
 use crate::transport::{StreamError, Transport, object_urgency};
-use crate::handles::{Announcement, FetchResponse, Fetching, NamespaceSubscription, Publication, Subscription, TracksSubscription};
+use crate::handles::{Announcement, FetchResponse, Fetching, NamespaceSubscription, PrefixSubscribing, Publication, Subscription, TracksSubscription};
 use crate::request::{DropQueue, Dropped, DroppedKind, IncomingRequest, LocalDropQueue, Obligation, Request, RequestKind, SubscribeOk, sealed};
 use log::{debug, error, trace};
 use moq_wire::control_message::subscribe::{SubscribeMessage, LocationFilter};
@@ -18,7 +18,7 @@ use moq_wire::control_message::{ClientSetupMessage, ControlMessageEnum, RequestR
 use moq_wire::datagram::ObjectDatagram;
 use moq_wire::object::{ObjectHeader, ObjectStatus};
 use moq_wire::range_filter::{ObjectFilter, RangeFilters};
-use moq_wire::{PublishDoneStatus, DEFAULT_MAX_REQUEST_ID_SETUP_PARAMETER, KeyValuePair, KeyValuePairs, Location, SessionCloseCode, MOQ_VERSION_DRAFT_11, RequestErrorCode, Namespace, NamespaceTrackname, ResetCode, RequestId, Role, DEFAULT_SUBSCRIBER_PRIORITY, SetupOptions, SubgroupLocation, TrackAlias, GroupOrder, Version};
+use moq_wire::{AuthorizationToken, PublishDoneStatus, DEFAULT_MAX_REQUEST_ID_SETUP_PARAMETER, KeyValuePair, KeyValuePairs, Location, SessionCloseCode, MOQ_VERSION_DRAFT_11, RequestErrorCode, Namespace, NamespaceTrackname, ResetCode, RequestId, Role, DEFAULT_SUBSCRIBER_PRIORITY, SetupOptions, SubgroupLocation, TrackAlias, GroupOrder, Version};
 use smallvec::SmallVec;
 use alloc::collections::{BTreeSet, VecDeque};
 use hashbrown::{HashMap, HashSet};
@@ -45,10 +45,19 @@ pub enum Event<Q: DropQueue = LocalDropQueue> {
     PublishNamespaceOk { request_id: RequestId },
     /// The peer withdrew a PUBLISH_NAMESPACE we accepted (draft-ietf-moq-transport-18 §8).
     NamespaceWithdrawn { request_id: RequestId, namespace: Namespace },
-    /// The peer cancelled a SUBSCRIBE_NAMESPACE or SUBSCRIBE_TRACKS we accepted: sending on its handle fails.
+    /// A SUBSCRIBE_NAMESPACE or SUBSCRIBE_TRACKS ended by the peer: one we accepted by its subscriber, sending
+    /// on its handle fails; ours by its publisher, for us every namespace it named is done.
     PrefixSubscriptionEnded { request_id: RequestId },
+    /// Our SUBSCRIBE_NAMESPACE or SUBSCRIBE_TRACKS was accepted.
+    PrefixSubscriptionOk { request_id: RequestId },
+    /// The namespace with `suffix` after the prefix of our SUBSCRIBE_NAMESPACE is published, from draft 16.
+    Namespace { request_id: RequestId, suffix: moq_wire::NamespaceTuple },
+    /// A namespace `Event::Namespace` named is no longer published.
+    NamespaceDone { request_id: RequestId, suffix: moq_wire::NamespaceTuple },
+    /// The track with `suffix` after the prefix of our SUBSCRIBE_TRACKS and `track_name` gets no PUBLISH, from draft 18.
+    PublishBlocked { request_id: RequestId, suffix: moq_wire::NamespaceTuple, track_name: Vec<u8> },
     /// Our FETCH was accepted, its objects end before `end_location`.
-    FetchOk { request_id: RequestId, end_of_track: bool, end_location: Location },
+    FetchOk { request_id: RequestId, end_of_track: bool, end_location: Location, group_order: GroupOrder },
     /// The subscriber cancelled a FETCH we answer: writing to its `FetchResponse` fails with `TrackEnded`.
     FetchCancelled { request_id: RequestId },
     /// Our TRACK_STATUS was answered: what a SUBSCRIBE_OK would name.
@@ -95,7 +104,8 @@ enum Unanswered {
     /// drafts 7 to 10 answer by the track's name
     TrackStatus { namespace_trackname: NamespaceTrackname },
     Fetch,
-    SubscribeNamespace,
+    /// drafts 7 to 10 refuse it by its prefix
+    SubscribeNamespace { prefix: moq_wire::NamespaceTuple },
     SubscribeTracks,
 }
 
@@ -139,7 +149,9 @@ pub struct MoqTransportSession<Q: DropQueue = LocalDropQueue> {
     active_subscriptions: HashMap<RequestId, TrackAlias>,
     pending_subscribe: HashMap<RequestId, PendingSubscribe>,
     /// Our unanswered TRACK_STATUS
-    pending_track_status: HashSet<RequestId>,
+    pending_track_status: HashMap<RequestId, NamespaceTrackname>,
+    /// what our requests carry, see `set_request_authorization`
+    request_authorization: authorization::RequestAuthorization,
     /// Our FETCHes
     fetches: HashMap<RequestId, fetches::InFetch>,
     /// The streams answering the peer's FETCHes
@@ -173,6 +185,10 @@ pub struct MoqTransportSession<Q: DropQueue = LocalDropQueue> {
     received_namespaces: HashMap<RequestId, Namespace>,
     /// The peer's SUBSCRIBE_NAMESPACEs and SUBSCRIBE_TRACKS we accepted, until either side ends them.
     prefix_subscriptions: HashSet<RequestId>,
+    /// Accepted SUBSCRIBE_NAMESPACEs of drafts 7 to 15
+    announcing_subscriptions: HashMap<RequestId, namespaces::AnnouncingSubscription>,
+    /// Our SUBSCRIBE_NAMESPACEs and SUBSCRIBE_TRACKS
+    prefix_subscribing: HashMap<RequestId, prefix_subscribing::PrefixSubscribingState>,
     pending_sent_publish_namespace: HashMap<RequestId, PublishNamespaceMessage>,
     out_padding_stream: Option<OutPaddingStream>,
     /// REQUEST_UPDATEs sent for an existing subscription (e.g.
@@ -248,7 +264,8 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
             next_out_track_alias: TrackAlias(0),
             active_subscriptions: HashMap::new(),
             pending_subscribe: HashMap::new(),
-            pending_track_status: HashSet::new(),
+            pending_track_status: HashMap::new(),
+            request_authorization: authorization::RequestAuthorization::default(),
             fetches: HashMap::new(),
             out_fetches: HashMap::new(),
             finishing_fetches: Vec::new(),
@@ -265,6 +282,8 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
             sent_namespaces: HashMap::new(),
             received_namespaces: HashMap::new(),
             prefix_subscriptions: HashSet::new(),
+            announcing_subscriptions: HashMap::new(),
+            prefix_subscribing: HashMap::new(),
             pending_sent_publish_namespace: HashMap::new(),
             out_padding_stream: None,
             pending_request_updates: HashSet::new(),
@@ -315,7 +334,8 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
             next_out_track_alias: TrackAlias(0),
             active_subscriptions: HashMap::new(),
             pending_subscribe: HashMap::new(),
-            pending_track_status: HashSet::new(),
+            pending_track_status: HashMap::new(),
+            request_authorization: authorization::RequestAuthorization::default(),
             fetches: HashMap::new(),
             out_fetches: HashMap::new(),
             finishing_fetches: Vec::new(),
@@ -332,6 +352,8 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
             sent_namespaces: HashMap::new(),
             received_namespaces: HashMap::new(),
             prefix_subscriptions: HashSet::new(),
+            announcing_subscriptions: HashMap::new(),
+            prefix_subscribing: HashMap::new(),
             pending_sent_publish_namespace: HashMap::new(),
             out_padding_stream: None,
             pending_request_updates: HashSet::new(),
@@ -401,15 +423,29 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
     /// letting the control channel decide (from the negotiated topology) whether
     /// it needs its own dedicated stream (draft 17+) or just the shared one.
     /// `Done` or `InsufficientCapacity` while no request stream can be opened (draft 17+).
-    fn send_request(&mut self, request_id: RequestId, cm: &ControlMessageEnum, t: &mut impl Transport) -> Result<()> {
+    /// Sends request `cm` with the tokens of `set_request_authorization`.
+    fn send_request(&mut self, request_id: RequestId, cm: &mut ControlMessageEnum, t: &mut impl Transport) -> Result<()> {
+        if let Some(tokens) = cm.request_authorization_tokens_mut() {
+            *tokens = self.request_authorization.for_request();
+        }
         let version = self.effective_version();
-        match self.control_channel.send_request(request_id, cm, version, t) {
+        let sent = self.control_channel.send_request(request_id, cm, version, t);
+        self.tokens_sent(request_id, sent.is_ok());
+        match sent {
             Ok(()) => Ok(()),
             Err(e @ (Error::Done | Error::InsufficientCapacity)) => Err(e),
             Err(e) => {
                 self.control_stream_failed(e, t);
                 Err(Error::SessionClosed)
             }
+        }
+    }
+
+    /// Commits or rolls back what the tokens of request `request_id` register, see `RequestAuthorization`.
+    pub(super) fn tokens_sent(&mut self, request_id: RequestId, sent: bool) {
+        match sent {
+            true => self.request_authorization.sent(request_id, self.control_channel.uses_per_request_streams()),
+            false => self.request_authorization.unsent(),
         }
     }
 
@@ -505,7 +541,7 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
                         done.push((track_alias, sg, stream_id, Disposition::Finished));
                         continue;
                     }
-                    let Some(deadline) = self.out_streams.get(&stream_id).and_then(|s| s.deadline(track.expiry_timeout(), track.fin_timeout())) else { continue };
+                    let Some(deadline) = self.out_streams.get(&stream_id).and_then(|s| s.deadline(track.expiry_timeout(s.publisher_timeouts), track.fin_timeout(s.publisher_timeouts))) else { continue };
                     if now > deadline {
                         done.push((track_alias, sg, stream_id, Disposition::Expired));
                     } else {
@@ -678,6 +714,9 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
                 Err(Error::Wire(moq_wire::Error::Unsupported(what))) => {
                     return self.close_session(SessionCloseCode::InternalError, &format!("{what} not implemented"), t);
                 }
+                Err(Error::Wire(e @ moq_wire::Error::KeyValueFormatting(_))) => {
+                    return self.close_session(SessionCloseCode::KeyValueFormattingError, &format!("malformed control message: {e:?}"), t);
+                }
                 Err(Error::Wire(e)) => {
                     return self.close_session(SessionCloseCode::ProtocolViolation, &format!("malformed control message: {e:?}"), t);
                 }
@@ -696,6 +735,11 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
                 Err(e) => {
                     // a FIN ends only the peer's direction (draft-ietf-moq-transport-19 §3.3.2), ours ends with the request
                     debug!("request stream {stream_id} ended: {e:?}");
+                    // except our prefix subscription's, which its publisher ends so (§10.18)
+                    if let Some(request_id) = self.prefix_subscribing_on(stream_id) {
+                        self.prefix_subscribing_ended(request_id);
+                        self.control_channel.end_request_stream(request_id, t);
+                    }
                     self.control_channel.request_stream_read_ended(stream_id);
                     return ControlFlow::Continue(());
                 }
@@ -753,9 +797,11 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
             Some(RequestRef::Stream) => self.control_channel.request_id_for_stream(stream_id),
             Some(RequestRef::Namespace(namespace)) if matches!(cm, ControlMessageEnum::PublishNamespaceDone(_)) => self.peer_publish_namespace_id(namespace),
             Some(RequestRef::Namespace(namespace)) => self.pending_sent_publish_namespace_id(namespace),
+            Some(RequestRef::Track(track)) => self.pending_track_status.iter().find(|(_, t)| *t == track).map(|(&request_id, _)| request_id),
         };
         let Some(request_id) = request_id else { return false };
         cm.set_request_id(request_id);
+        self.request_authorization.answered(request_id);
         self.resolve_track_alias(cm)
     }
 
@@ -798,12 +844,33 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
         if self.selected_version.is_none() && !setup {
             return Err((SessionCloseCode::ProtocolViolation, format!("{} before SETUP", cm.qlog_type_name())));
         }
+        self.validate_authorization(cm.authorization_tokens(), setup)?;
         if let ControlMessageEnum::MaxRequestId(cm) = cm
             && cm.max_request_id < self.max_request_id
         {
             return Err((SessionCloseCode::ProtocolViolation, format!("MAX_REQUEST_ID decreased to {}", cm.max_request_id)));
         }
         peer_request_id(cm).map_or(Ok(()), |request_id| self.accept_peer_request_id(request_id))
+    }
+
+    /// The peer's token aliases: our MAX_AUTH_TOKEN_CACHE_SIZE is 0, it registers none (draft-ietf-moq-transport-19
+    /// §10.2.2). In SETUP a REGISTER is used as USE_VALUE (§10.3.1.4).
+    fn validate_authorization(&self, tokens: &[AuthorizationToken], setup: bool) -> core::result::Result<(), (SessionCloseCode, String)> {
+        for token in tokens {
+            match *token {
+                AuthorizationToken::Register { alias, .. } if !setup => {
+                    return Err((SessionCloseCode::AuthTokenCacheOverflow, format!("token alias {alias} registered, MAX_AUTH_TOKEN_CACHE_SIZE is 0")));
+                }
+                AuthorizationToken::Delete { .. } | AuthorizationToken::UseAlias { .. } if setup && self.server => {
+                    return Err((SessionCloseCode::ProtocolViolation, "a token alias referenced in SETUP".into()));
+                }
+                AuthorizationToken::Delete { alias } | AuthorizationToken::UseAlias { alias } => {
+                    return Err((SessionCloseCode::UnknownAuthTokenAlias, format!("token alias {alias} not registered")));
+                }
+                AuthorizationToken::Register { .. } | AuthorizationToken::UseValue { .. } => {}
+            }
+        }
+        Ok(())
     }
 
     /// Raises the peer's Request ID limit by the configured window once half
@@ -977,17 +1044,36 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
                 // REQUEST_UPDATE is answered, SUBSCRIBE_UPDATE before draft 15 isn't
                 let answered = cm.request_id.filter(|_| self.effective_version().request_update_has_parameters());
                 let unanswered = Unanswered::RequestUpdate { existing_request_id: cm.existing_request_id };
-                let track_alias = match self.out_requests.get(&cm.existing_request_id).copied() {
-                    // TODO replacing Range Filters (draft-ietf-moq-transport-19 §5.1.3), until then an update with them is refused
-                    Some(track_alias) if cm.range_filters.is_empty() => track_alias,
-                    found => {
-                        let error_code = if found.is_some() { RequestErrorCode::NotSupported } else { RequestErrorCode::DoesNotExist };
+                // of a SUBSCRIBE_NAMESPACE or SUBSCRIBE_TRACKS we accepted, e.g. a new prefix the application
+                // refuses as PREFIX_OVERLAP (draft-ietf-moq-transport-19 §10.2.19)
+                if self.prefix_subscriptions.contains(&cm.existing_request_id) {
+                    if let Some(request_id) = answered {
+                        self.receive_request(request_id, unanswered, cm, IncomingRequest::RequestUpdate);
+                    }
+                    return;
+                }
+                // the Range Filters it names replace the ones of their type, for the objects not sent yet
+                // (draft-ietf-moq-transport-19 §5.1.3)
+                let updated = self.out_requests.get(&cm.existing_request_id).copied().ok_or(RequestErrorCode::DoesNotExist).and_then(|track_alias| {
+                    if cm.range_filters.is_empty() {
+                        return Ok((track_alias, None));
+                    }
+                    let range_filters = self.out_tracks.get(&track_alias).map(|track| track.range_filters.updated(&cm.range_filters)).unwrap_or_default();
+                    let object_filter = self.object_filter(&range_filters).ok_or(RequestErrorCode::InvalidFilter)?;
+                    Ok((track_alias, Some((range_filters, object_filter))))
+                });
+                let (track_alias, filters) = match updated {
+                    Ok(updated) => updated,
+                    Err(error_code) => {
                         if let Some(request_id) = answered {
                             self.send_rejection(request_id, unanswered, error_code, t);
                         }
                         return;
                     }
                 };
+                if let (Some(track), Some((range_filters, object_filter))) = (self.out_tracks.get_mut(&track_alias), filters) {
+                    (track.range_filters, track.object_filter) = (range_filters, object_filter);
+                }
                 if let Some(track) = self.out_tracks.get_mut(&track_alias) {
                     track.update_timeouts(DeliveryTimeouts::from_millis(cm.object_delivery_timeout, cm.subgroup_delivery_timeout));
                 }
@@ -1013,10 +1099,13 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
                 let request_id = cm.request_id();
                 if self.pending_request_updates.remove(&request_id) {
                     self.events.push_back(Event::RequestUpdateOk { request_id, largest_location: cm.largest_location() });
+                } else if self.prefix_subscribing_accepted(request_id) {
                 } else if let Some(pom) = self.pending_sent_publish_namespace.remove(&request_id) {
                     self.sent_namespaces.insert(request_id, pom.take_track_namespace());
-                    self.events.push_back(Event::PublishNamespaceOk { request_id });
-                } else if self.pending_track_status.remove(&request_id) {
+                    if self.subscription_announcement(request_id).is_none() {
+                        self.events.push_back(Event::PublishNamespaceOk { request_id });
+                    }
+                } else if self.pending_track_status.remove(&request_id).is_some() {
                     // the reply ends the request
                     self.control_channel.end_request_stream(request_id, t);
                     self.events.push_back(Event::TrackStatus { request_id, largest_location: cm.largest_location(), track_properties: cm.track_properties().clone() });
@@ -1055,8 +1144,19 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
             }
             ControlMessageEnum::TrackStatusOk(cm) => {
                 let request_id = cm.request_id();
-                if self.pending_track_status.remove(&request_id) {
+                if self.pending_track_status.remove(&request_id).is_some() {
                     self.events.push_back(Event::TrackStatus { request_id, largest_location: cm.largest_location, track_properties: cm.track_properties });
+                }
+            }
+            ControlMessageEnum::TrackStatusReply(cm) => {
+                let request_id = cm.request_id();
+                match cm.status {
+                    Ok(largest_location) => if self.pending_track_status.remove(&request_id).is_some() {
+                        self.events.push_back(Event::TrackStatus { request_id, largest_location, track_properties: KeyValuePairs::new() });
+                    },
+                    Err(error_code) => {
+                        self.fail_pending_request(request_id, RequestFailure::Rejected(RequestErrorMessage::new(request_id, error_code)), t);
+                    }
                 }
             }
             ControlMessageEnum::TrackStatusError(cm) => {
@@ -1072,8 +1172,9 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
             }
             ControlMessageEnum::FetchOk(cm) => {
                 let request_id = cm.request_id();
-                if self.fetches.contains_key(&request_id) {
-                    self.events.push_back(Event::FetchOk { request_id, end_of_track: cm.end_of_track, end_location: cm.end_location });
+                // answered in the order we asked for
+                if let Some(fetch) = self.fetches.get(&request_id) {
+                    self.events.push_back(Event::FetchOk { request_id, end_of_track: cm.end_of_track, end_location: cm.end_location, group_order: fetch.group_order });
                 }
             }
             ControlMessageEnum::FetchError(cm) => {
@@ -1081,16 +1182,55 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
             }
             ControlMessageEnum::FetchCancel(cm) => self.end_peer_request(cm.request_id, t),
             ControlMessageEnum::SubscribeNamespace(cm) => {
+                use moq_wire::control_message::{SubscribeOptions, SubscribeTracksMessage};
                 self.control_channel.record_request_stream_if_needed(stream_id, cm.request_id, t);
-                self.receive_request(cm.request_id, Unanswered::SubscribeNamespace, cm, IncomingRequest::SubscribeNamespace);
+                match cm.options {
+                    SubscribeOptions::Namespace => {
+                        let unanswered = Unanswered::SubscribeNamespace { prefix: cm.prefix.clone() };
+                        self.receive_request(cm.request_id, unanswered, cm, IncomingRequest::SubscribeNamespace);
+                    }
+                    // drafts 16 and 17: what SUBSCRIBE_TRACKS asks for from draft 18
+                    SubscribeOptions::Publish => {
+                        let message = SubscribeTracksMessage { request_id: cm.request_id, prefix: cm.prefix, forward: cm.forward, group_order: None, defaults: Default::default(), authorization_tokens: cm.authorization_tokens };
+                        self.receive_request(cm.request_id, Unanswered::SubscribeTracks, message, IncomingRequest::SubscribeTracks);
+                    }
+                    SubscribeOptions::Both => {
+                        debug!("refusing SUBSCRIBE_NAMESPACE {} for NAMESPACE and PUBLISH, one handle serves one", cm.prefix);
+                        self.send_rejection(cm.request_id, Unanswered::SubscribeNamespace { prefix: cm.prefix }, RequestErrorCode::NotSupported, t);
+                    }
+                }
+            }
+            ControlMessageEnum::Namespace(cm) => self.on_prefix_subscribing(stream_id, t, |request_id| Event::Namespace { request_id, suffix: cm.suffix }),
+            ControlMessageEnum::NamespaceDone(cm) => self.on_prefix_subscribing(stream_id, t, |request_id| Event::NamespaceDone { request_id, suffix: cm.suffix }),
+            ControlMessageEnum::PublishBlocked(cm) => {
+                self.on_prefix_subscribing(stream_id, t, |request_id| Event::PublishBlocked { request_id, suffix: cm.suffix, track_name: cm.track_name });
             }
             ControlMessageEnum::SubscribeTracks(cm) => {
                 self.control_channel.record_request_stream_if_needed(stream_id, cm.request_id, t);
+                if self.object_filter(&cm.defaults.range_filters).is_none() {
+                    self.send_rejection(cm.request_id, Unanswered::SubscribeTracks, RequestErrorCode::InvalidFilter, t);
+                    return;
+                }
                 self.receive_request(cm.request_id, Unanswered::SubscribeTracks, cm, IncomingRequest::SubscribeTracks);
             }
-            // TODO UNSUBSCRIBE_NAMESPACE, with SUBSCRIBE_NAMESPACE of drafts 13 to 17
-            cm => {
-                let _ = self.close_session(SessionCloseCode::InternalError, &format!("{} not implemented", cm.qlog_type_name()), t);
+            ControlMessageEnum::ControlStreamSubscribeNamespace(cm) => {
+                // drafts 7 to 10 have no Request ID
+                let request_id = cm.request_id.unwrap_or_else(|| self.local_request_id());
+                let unanswered = Unanswered::SubscribeNamespace { prefix: cm.prefix.clone() };
+                let message = moq_wire::control_message::SubscribeNamespaceMessage { request_id, prefix: cm.prefix, options: Default::default(), forward: true, authorization_tokens: cm.authorization_tokens };
+                self.receive_request(request_id, unanswered, message, IncomingRequest::SubscribeNamespace);
+            }
+            ControlMessageEnum::UnsubscribeNamespace(cm) => self.unsubscribed_namespace(cm, t),
+            ControlMessageEnum::SubscribeNamespaceOk(cm) => {
+                if let Some(request_id) = self.prefix_subscribing_id(cm.request_id, &cm.prefix) {
+                    self.prefix_subscribing_accepted(request_id);
+                }
+            }
+            ControlMessageEnum::SubscribeNamespaceError(cm) => {
+                if let Some(request_id) = self.prefix_subscribing_id(cm.request_id, &cm.prefix) {
+                    let error = RequestErrorMessage::new(request_id, cm.error_code).with_reason(cm.error_reason);
+                    self.fail_pending_request(request_id, RequestFailure::Rejected(error), t);
+                }
             }
         }
     }
@@ -1105,6 +1245,7 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
         if let Some(track) = self.out_requests.get(&request_id).and_then(|track_alias| self.out_tracks.get_mut(track_alias)) {
             track.update_timeouts(DeliveryTimeouts::from_millis(message.object_delivery_timeout, message.subgroup_delivery_timeout));
             track.object_filter = object_filter;
+            track.range_filters = message.range_filters.clone();
         }
         self.events.push_back(Event::PublishOk { request_id, message });
     }
@@ -1118,10 +1259,19 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
     /// Our SETUP options, each draft carries those it has.
     fn setup_options(&self) -> SetupOptions {
         let (authority, path) = self.config.native_quic_uri.clone().unzip();
-        SetupOptions { max_request_id: Some(self.out_max_request_id), max_filter_ranges: self.config.max_filter_ranges, role: Some(Role::PubSub), authority, path, ..SetupOptions::default() }
+        SetupOptions {
+            max_request_id: Some(self.out_max_request_id),
+            max_filter_ranges: self.config.max_filter_ranges,
+            role: Some(Role::PubSub),
+            authority,
+            path,
+            authorization_tokens: self.config.authorization_tokens.clone(),
+            ..SetupOptions::default()
+        }
     }
 
     fn apply_peer_setup_options(&mut self, options: &SetupOptions) {
+        self.request_authorization.peer_setup(options.max_auth_token_cache_size, &self.config.authorization_tokens);
         self.max_request_id = options.max_request_id.unwrap_or(RequestId(DEFAULT_MAX_REQUEST_ID_SETUP_PARAMETER));
         self.control_channel.peer_max_request_updates = options.max_request_updates.unwrap_or(0);
     }
@@ -1186,18 +1336,21 @@ fn peer_request_id(cm: &ControlMessageEnum) -> Option<RequestId> {
         ControlMessageEnum::Publish(cm) => Some(cm.request_id),
         ControlMessageEnum::PublishNamespace(cm) => cm.request_id(),
         ControlMessageEnum::SubscribeNamespace(cm) => Some(cm.request_id),
+        ControlMessageEnum::ControlStreamSubscribeNamespace(cm) => cm.request_id,
         ControlMessageEnum::SubscribeTracks(cm) => Some(cm.request_id),
         _ => None,
     }
 }
 
 mod datagrams;
+mod authorization;
 mod namespaces;
+mod prefix_subscribing;
 mod fetches;
 pub use fetches::FetchOptions;
 mod publications;
 pub use datagrams::OutgoingDatagram;
-pub use publications::OutgoingObject;
+pub use publications::{OutgoingObject, PublishOptions};
 mod requests;
 mod subscriptions;
 pub use subscriptions::SubscribeOptions;

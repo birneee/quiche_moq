@@ -1,124 +1,66 @@
 use criterion::{Criterion, criterion_group, criterion_main};
-use moq_object_cache::{Level, LevelSlotObjectCache, NewObject, ObjectCache, PackedObjectCache, SlotObjectCache};
-use moq_wire::Location;
+use moq_object_cache::{NewObject, ObjectCache};
+use moq_wire::{Location, Timestamp};
 
-fn loc(group: u64, object: u64) -> Location {
-    Location { group, object }
+const MAX_CACHED: usize = 64;
+
+fn write_object(cache: &mut ObjectCache, number: u64, payload_len: usize) {
+    let location = Location { group: number / 256, object: number % 256 };
+    cache.begin(NewObject::new(location, payload_len, Timestamp::default())).unwrap();
+    let mut object = cache.find_mut(location).unwrap();
+    object.unfilled().fill(0xAB);
+    object.advance_write_pos(payload_len);
 }
 
-fn write_object(cache: &mut dyn ObjectCache, seq: u64, payload_len: usize) {
-    let l = loc(seq / 256, seq % 256);
-    cache.begin(NewObject::new(l, payload_len)).ok();
-    if let Some(mut obj) = cache.latest_mut() {
-        let buf = obj.unfilled();
-        buf.fill(0xAB);
-        let n = buf.len();
-        obj.advance_write_pos(n);
+/// A cache that is full: each object written from now on evicts the oldest.
+fn full_cache(sizes: &[usize]) -> (ObjectCache, u64) {
+    let largest = *sizes.iter().max().unwrap();
+    let mut cache = ObjectCache::new(MAX_CACHED, largest, largest);
+    for number in 0..MAX_CACHED {
+        write_object(&mut cache, number as u64, sizes[number % sizes.len()]);
     }
+    (cache, MAX_CACHED as u64)
 }
 
-fn read_one(cache: &dyn ObjectCache, after: Option<Location>) -> Option<Location> {
-    cache.next_after(after).map(|obj| {
-        let s = obj.readable_from(0);
-        std::hint::black_box(s.first());
-        std::hint::black_box(s.last());
-        obj.location()
-    })
-}
-
-fn fill_cache(cache: &mut dyn ObjectCache, n_objects: usize, sizes: &[usize]) {
-    for i in 0..n_objects {
-        write_object(cache, i as u64, sizes[i % sizes.len()]);
-    }
-}
-
-/// One criterion iteration: write one object (evicting oldest), advance consumer one step.
-fn steady_state_tick(cache: &mut dyn ObjectCache, seq: &mut u64, read_loc: &mut Option<Location>, sizes: &[usize]) {
-    write_object(cache, *seq, sizes[*seq as usize % sizes.len()]);
-    *seq += 1;
-    *read_loc = read_one(cache, *read_loc);
-}
-
-/// Steady-state locality: cache stays full, each iteration writes one object
-/// (evicting the oldest) and advances the consumer cursor one step.
+/// Each iteration writes one object and a reader takes the next one by location.
 fn bench_steady_state(c: &mut Criterion) {
-    const MAX_CACHED: usize = 64;
-
-    // Equal-size: 1 KiB audio frames.
-    {
-        const OBJ_SIZE: usize = 1024;
-        let sizes = &[OBJ_SIZE][..];
-        let mut group = c.benchmark_group("steady_state_equal_size");
-
-        group.bench_function("SlotObjectCache", |b| {
-            let mut cache = SlotObjectCache::new(MAX_CACHED, OBJ_SIZE);
-            fill_cache(&mut cache, MAX_CACHED, sizes);
-            let mut seq = MAX_CACHED as u64;
-            let mut read_loc = None;
-            b.iter(|| steady_state_tick(&mut cache, &mut seq, &mut read_loc, sizes));
+    // 1 KiB audio frames, and video: mostly ~1 KiB delta frames, a 64 KiB keyframe now and then
+    for (name, sizes) in [("equal_size", &[1024][..]), ("mixed_size", &[1024, 1024, 1024, 1024, 1024, 1024, 1024, 65536][..])] {
+        c.bench_function(&format!("steady_state_{name}"), |b| {
+            let (mut cache, mut number) = full_cache(sizes);
+            let mut read = None;
+            b.iter(|| {
+                write_object(&mut cache, number, sizes[number as usize % sizes.len()]);
+                number += 1;
+                read = cache.next_after(read).map(|object| {
+                    std::hint::black_box(object.readable_from(0).last());
+                    object.location()
+                });
+            });
         });
-        group.bench_function("PackedObjectCache", |b| {
-            let mut cache = PackedObjectCache::new(MAX_CACHED, OBJ_SIZE, OBJ_SIZE);
-            fill_cache(&mut cache, MAX_CACHED, sizes);
-            let mut seq = MAX_CACHED as u64;
-            let mut read_loc = None;
-            b.iter(|| steady_state_tick(&mut cache, &mut seq, &mut read_loc, sizes));
-        });
-
-        group.bench_function("LevelSlotObjectCache", |b| {
-            let mut cache = LevelSlotObjectCache::new(vec![Level::new(OBJ_SIZE, MAX_CACHED)]);
-            fill_cache(&mut cache, MAX_CACHED, sizes);
-            let mut seq = MAX_CACHED as u64;
-            let mut read_loc = None;
-            b.iter(|| steady_state_tick(&mut cache, &mut seq, &mut read_loc, sizes));
-        });
-
-        group.finish();
-    }
-
-    // Video: I-frame (50 KiB) every 30 P-frames (5 KiB).
-    {
-        const I_FRAME: usize = 50 * 1024;
-        const P_FRAME: usize = 5 * 1024;
-        const MAX_OBJ: usize = I_FRAME;
-        const AVG_SIZE: usize = (I_FRAME + 29 * P_FRAME) / 30;
-        let pattern: Vec<usize> = std::iter::once(I_FRAME)
-            .chain(std::iter::repeat_n(P_FRAME, 29))
-            .collect();
-
-        let mut group = c.benchmark_group("steady_state_video");
-
-        group.bench_function("SlotObjectCache", |b| {
-            let mut cache = SlotObjectCache::new(MAX_CACHED, MAX_OBJ);
-            fill_cache(&mut cache, MAX_CACHED, &pattern);
-            let mut seq = MAX_CACHED as u64;
-            let mut read_loc = None;
-            b.iter(|| steady_state_tick(&mut cache, &mut seq, &mut read_loc, &pattern));
-        });
-        group.bench_function("PackedObjectCache", |b| {
-            let mut cache = PackedObjectCache::new(MAX_CACHED, MAX_OBJ, AVG_SIZE);
-            fill_cache(&mut cache, MAX_CACHED, &pattern);
-            let mut seq = MAX_CACHED as u64;
-            let mut read_loc = None;
-            b.iter(|| steady_state_tick(&mut cache, &mut seq, &mut read_loc, &pattern));
-        });
-
-        // LevelSlotObjectCache: 60 small slots + 4 large slots = 64 total,
-        // matching the 1:30 I/P ratio of the pattern (2 I-frames per 60 P-frames).
-        group.bench_function("LevelSlotObjectCache", |b| {
-            let mut cache = LevelSlotObjectCache::new(vec![
-                Level::new(P_FRAME, 60),
-                Level::new(I_FRAME, 4),
-            ]);
-            fill_cache(&mut cache, MAX_CACHED, &pattern);
-            let mut seq = MAX_CACHED as u64;
-            let mut read_loc = None;
-            b.iter(|| steady_state_tick(&mut cache, &mut seq, &mut read_loc, &pattern));
-        });
-
-        group.finish();
     }
 }
 
-criterion_group!(benches, bench_steady_state);
+/// Each iteration writes one object and every reader, e.g. a subscriber a relay forwards to, takes what arrived
+/// since it last looked.
+fn bench_many_readers(c: &mut Criterion) {
+    for readers in [1, 1000, 10_000] {
+        c.bench_function(&format!("arrived_since_{readers}_readers"), |b| {
+            let (mut cache, mut number) = full_cache(&[1024]);
+            let mut seen = vec![cache.next_arrival(); readers];
+            b.iter(|| {
+                write_object(&mut cache, number, 1024);
+                number += 1;
+                for seen in &mut seen {
+                    for (_, object) in cache.arrived_since(*seen) {
+                        std::hint::black_box(object.readable_from(0).last());
+                    }
+                    *seen = cache.next_arrival();
+                }
+            });
+        });
+    }
+}
+
+criterion_group!(benches, bench_steady_state, bench_many_readers);
 criterion_main!(benches);

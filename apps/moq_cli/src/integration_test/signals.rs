@@ -22,7 +22,7 @@ fn sigusr1_ping_sends_ping_observable_via_qlog() {
 
     let (listen_thread, listen_stop) = node::run_stoppable(listen_args);
     let (connect_thread, connect_stop) = node::run_stoppable(connect_args);
-    std::thread::sleep(Duration::from_millis(200)); // allow the session to establish
+    connect_stop.wait_sessions(1);
 
     raise(libc::SIGUSR1);
     std::thread::sleep(Duration::from_millis(200)); // allow the ping to be sent and qlog'd
@@ -64,7 +64,7 @@ fn sigusr1_toggle_padding_stream_starts_then_stops_observable_via_qlog() {
 
     let (listen_thread, listen_stop) = node::run_stoppable(listen_args);
     let (connect_thread, connect_stop) = node::run_stoppable(connect_args);
-    std::thread::sleep(Duration::from_millis(200)); // allow the session to establish
+    connect_stop.wait_sessions(1);
 
     raise(libc::SIGUSR1); // start
     std::thread::sleep(Duration::from_millis(200));

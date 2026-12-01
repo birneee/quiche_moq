@@ -1,7 +1,8 @@
 use moq_wire::{KeyValuePairs, Location};
 use moq_wire::object::ObjectStatus;
+use moq_wire::Timestamp;
+
 use crate::NewObject;
-use web_time::Instant;
 
 pub(crate) struct ObjectMeta {
     pub(crate) location: Location,
@@ -15,7 +16,14 @@ pub(crate) struct ObjectMeta {
     pub(crate) properties: KeyValuePairs,
     pub(crate) payload_len: usize,
     pub(crate) write_pos: usize,
-    pub(crate) received_at: Instant,
+    /// When its first byte was received or produced, as the caller says: delivery timeouts and cache durations count
+    /// from it (draft-ietf-moq-transport-19 §8, §12.3).
+    pub(crate) received_at: Timestamp,
+    /// When its last byte was written, if whoever wrote it said so: what a jitter buffer counts as its arrival.
+    pub(crate) completed_at: Option<Timestamp>,
+    /// Sources filling it now, e.g. the subscriptions of the track on several paths: canceled once the last one
+    /// gives up, see `abandon`.
+    pub(crate) sources: u32,
     /// Whether this is confirmed to be the last Object of its Subgroup — set
     /// after the fact via `ObjectCache::mark_end_of_subgroup` once whoever
     /// filled the cache actually knows (a local publisher detecting its own
@@ -40,11 +48,11 @@ pub(crate) struct ObjectMeta {
 }
 
 impl ObjectMeta {
-    /// A Normal object begun now, nothing of its payload written.
+    /// A Normal object, nothing of its payload written.
     pub(crate) fn new(object: NewObject) -> Self {
-        let NewObject { location, subgroup_id, publisher_priority, end_of_subgroup, properties, payload_len } = object;
+        let NewObject { location, subgroup_id, publisher_priority, end_of_subgroup, properties, payload_len, received_at } = object;
         Self {
-            location, subgroup_id, publisher_priority, properties, payload_len, write_pos: 0, received_at: Instant::now(), end_of_subgroup,
+            location, subgroup_id, publisher_priority, properties, payload_len, write_pos: 0, received_at, completed_at: None, sources: 0, end_of_subgroup,
             end_of_group: false, datagram: false, subgroup_reset: false, canceled: false, status: ObjectStatus::Normal,
         }
     }
@@ -115,8 +123,12 @@ impl CachedObjectRef<'_> {
     pub fn payload_len(&self) -> usize {
         self.meta.payload_len
     }
-    pub fn received_at(&self) -> Instant {
+    pub fn received_at(&self) -> Timestamp {
         self.meta.received_at
+    }
+    /// When its last byte was written, `None` while it arrives or if nobody noted it.
+    pub fn completed_at(&self) -> Option<Timestamp> {
+        self.meta.completed_at
     }
     pub fn state(&self) -> ObjectState {
         self.meta.state()
@@ -146,9 +158,29 @@ impl CachedObjectMutRef<'_> {
     pub fn advance_write_pos(&mut self, n: usize) {
         self.meta.write_pos += n;
     }
-    /// `payload_len` is left as originally announced — `PackedObjectCache`
-    /// still needs it to know the byte range this object physically
-    /// reserved (see its wraparound collision check in `begin()`).
+    /// One more source fills it.
+    pub(crate) fn add_source(&mut self) {
+        self.meta.sources += 1;
+    }
+
+    /// A source gave it up: canceled if it was the last one and the object is not complete. Whether it was
+    /// canceled.
+    pub(crate) fn abandon(&mut self) -> bool {
+        self.meta.sources = self.meta.sources.saturating_sub(1);
+        let canceled = self.meta.sources == 0 && self.meta.state() == ObjectState::Progressing;
+        if canceled {
+            self.cancel();
+        }
+        canceled
+    }
+
+    /// Notes that the object is complete at `now`, if it is and was not noted before.
+    pub fn note_completed(&mut self, now: Timestamp) {
+        if self.meta.state() == ObjectState::Completed {
+            self.meta.completed_at.get_or_insert(now);
+        }
+    }
+    /// `payload_len` is left as originally announced, the object keeps the bytes it reserved.
     /// `write_pos` resets to 0 so a caller that reads `readable_from(0)`
     /// without checking `state()` first sees an empty slice rather than a
     /// truncated fragment of the payload.
@@ -162,6 +194,8 @@ impl CachedObjectMutRef<'_> {
         self.meta.write_pos = 0;
         self.meta.canceled = false;
         self.meta.subgroup_reset = false;
+        self.meta.completed_at = None;
+        self.meta.sources = 0;
     }
     pub fn set_end_of_subgroup(&mut self) {
         self.meta.end_of_subgroup = true;

@@ -12,7 +12,7 @@ categories = ["network-programming", "multimedia", "no-std"]
 [features]
 default = ["std"]
 # `Timestamp::now()`, `SharedDropQueue`
-std = ["dep:web-time"]
+std = ["moq_wire/std"]
 qlog = ["std", "dep:qlog", "dep:serde_json", "moq_wire/qlog"]
 # in-memory `MockTransport`/`MockPipe` for other crates' tests
 test-utils = []
@@ -23,7 +23,6 @@ short_buf = { path = "../short_buf", version = "0.1.0" }
 log = { workspace = true }
 smallvec = { workspace = true }
 hashbrown = "0.16"
-web-time = { workspace = true, optional = true }
 qlog = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 

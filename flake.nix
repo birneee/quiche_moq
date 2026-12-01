@@ -37,7 +37,7 @@
           };
           toolchainWith =
             targets:
-            pkgs.rust-bin.stable."1.92.0".default.override {
+            pkgs.rust-bin.stable."1.95.0".default.override {
               extensions = [
                 "rust-src"
                 "clippy"
@@ -61,8 +61,8 @@
             outputHashes = {
               "quiche_endpoint-0.1.0" = "sha256-jENeNMvcmxRV7gJpKOSC8X4pOmJdL9x6eWU8Xrw5cdE=";
               "quiche_mio_runner-0.1.0" = "sha256-Wi1/6o1j5Iutl2ukykkVNGWOTfqSRlLkqqWOwsEaM5c=";
-              "datagram-socket-0.8.0" = "sha256-URJo1AFpuCJNtSKcvo9RIQMyl6XuM6iiFqQq8/otIWo=";
-            };
+              # the quiche fork, one hash for all of its crates
+              "octets-0.3.6" = "sha256-URJo1AFpuCJNtSKcvo9RIQMyl6XuM6iiFqQq8/otIWo=";            };
           };
           # Git-tracked files only (drops target/, .direnv/, drafts/, qlog/*.sqlog
           # etc. via .gitignore), minus tracked dirs/files that aren't part of the
@@ -125,7 +125,7 @@
               hash = "sha256-Z8+dUXPQq7S+Q7DWNr2Y9d8GMuEdSnq00quUR0wDNPM=";
             };
           };
-          # moq_web/dist as moq_web/make-dist builds it, without wasm-opt
+          # apps/moq_web/dist as apps/moq_web/make-dist builds it, without wasm-opt
           webPlayer = rustPlatform.buildRustPackage {
             pname = "moq_web";
             version = (pkgs.lib.importTOML ./apps/moq_web/Cargo.toml).package.version;
@@ -148,11 +148,37 @@
             '';
             doCheck = false;
           };
-          # stats.js r17 for the web player's stats panels, as moq_web/make-dist fetches it
+          # stats.js r17 for the web player's stats panels, as apps/moq_web/make-dist fetches it
           statsJs = pkgs.fetchurl {
             url = "https://raw.githubusercontent.com/mrdoob/stats.js/5f0f917354ea2184456e5e361da5df6166306fbf/build/stats.min.js";
             sha256 = "8a2c2b2d6e1250186bcd6adf5b65593fff66a301d7f8ab3510a39116fe041dd1";
           };
+          # the default shell, with more `packages` and `env` for what only some checks need
+          devShell =
+            {
+              packages ? [ ],
+              env ? { },
+            }:
+            pkgs.mkShell {
+              inputsFrom = [
+                self'.packages.default
+              ];
+              packages = [
+                devToolchain
+                pkgs.ffmpeg
+                pkgs.wasm-pack
+              ]
+              ++ packages;
+              env = {
+                LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
+                RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
+              }
+              // env;
+              shellHook = ''
+                # Symlink for IDEs
+                ln -sfn ${devToolchain} $PWD/.rust-toolchain
+              '';
+            };
           interopImages = import ./interop/interop.nix {
             inherit pkgs;
             moq-cli = self'.packages.moq-cli;
@@ -165,10 +191,6 @@
         in
         {
           packages.moq-cli = buildMember "moq-cli" "apps/moq_cli";
-          packages.time-client-example = buildMember "time-client" "quiche/quiche_moq/examples/time-client";
-          packages.time-server-example = buildMember "time-server" "quiche/quiche_moq/examples/time-server";
-          packages.video-client-example = buildMember "video-client" "quiche/quiche_moq/examples/video-client";
-          packages.video-server-example = buildMember "video-server" "quiche/quiche_moq/examples/video-server";
           packages.web-player = webPlayer;
           packages.default = self'.packages.moq-cli;
           packages.interop-image = interopImages.image;
@@ -183,21 +205,27 @@
             moq-cli = self'.packages.moq-cli;
             webPlayer = self'.packages.web-player;
           });
-          devShells.default = pkgs.mkShell {
-            inputsFrom = [
-              self'.packages.default
-            ];
+          # for check.sh
+          devShells.default = devShell { };
+          # for bindings/run-examples.sh
+          devShells.bindings = devShell {
             packages = [
-              devToolchain
-              pkgs.ffmpeg
-              pkgs.wasm-pack
+              pkgs.python3
+              pkgs.kotlin
+              pkgs.jdk
+              pkgs.nodejs
             ];
-            LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
-            RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
-            shellHook = ''
-              # Symlink for IDEs
-              ln -sfn ${devToolchain} $PWD/.rust-toolchain
-            '';
+            # the Kotlin example's UniFFI bindings load the library by JNA
+            env.JNA_JAR = "${pkgs.jna}/share/java/jna.jar";
+          };
+          # for transport/wasm/run-test.sh, nixpkgs has Chromium for Linux only
+          devShells.browser = devShell {
+            packages = [
+              # wasm-bindgen-test-runner
+              wasmBindgenCli
+              pkgs.chromium
+              pkgs.chromedriver
+            ];
           };
         };
     };

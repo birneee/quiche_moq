@@ -7,6 +7,7 @@ use moq_wire::{KeyValuePairs, ResetCode, ToBytes, TrackAlias, Version};
 use moq_wire::subgroup::SubgroupType;
 use moq_wire::object::{ObjectHeader, ObjectStatus};
 use moq_wire::subgroup::SubgroupHeader;
+use crate::out_track::DeliveryTimeouts;
 use crate::time::Timestamp;
 use core::time::Duration;
 
@@ -35,11 +36,22 @@ pub(crate) struct OutStream {
     received_at: Option<Timestamp>,
     /// When the FIN was written, the start of the timer until it is acked.
     fin_sent_at: Option<Timestamp>,
+    /// The publisher's delivery timeouts of this subgroup, Object Properties of its first object
+    /// (draft-ietf-moq-transport-19 §8).
+    pub(crate) publisher_timeouts: DeliveryTimeouts,
     /// reused for every header on this stream
     header_buf: Vec<u8>,
 }
 
 impl OutStream {
+    pub(crate) fn stream_id(&self) -> u64 {
+        self.stream_id
+    }
+
+    pub(crate) fn publisher_priority(&self) -> u8 {
+        self.publisher_priority
+    }
+
     pub fn new(
         stream_id: u64,
         track_alias: TrackAlias,
@@ -61,6 +73,7 @@ impl OutStream {
             last_object_id: None,
             received_at: None,
             fin_sent_at: None,
+            publisher_timeouts: DeliveryTimeouts::default(),
             header_buf: Vec::new(),
         }
     }
@@ -147,7 +160,7 @@ impl OutStream {
                                 "extension_headers_length": object_header.properties_len() as u64,
                                 "extension_headers": object_header.properties_to_qlog(),
                                 "object_payload_length": object_header.payload_len() as u64,
-                                "object_status": object_header.status().map(ObjectStatus::encode),
+                                "object_status": object_header.status().and_then(|status| status.encode(self.version).ok()),
                             }),
                         }).ok();
                     }

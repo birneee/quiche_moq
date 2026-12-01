@@ -1,10 +1,12 @@
+use crate::prelude::*;
 use crate::bytes::{FromBytes, ToBytes};
 use crate::error::Result;
-use crate::message_parameters::{MessageParams, Param};
+use crate::message_parameters::MessageParams;
 use crate::{RequestId, Version, PUBLISH_NAMESPACE_MESSAGE_ID};
 use crate::{Frame, Reader, Writer};
 use crate::control_message::{decode_request_id, encode_request_id, required, ControlMessage};
 use crate::namespace::Namespace;
+use crate::AuthorizationToken;
 
 /// PUBLISH_NAMESPACE (draft-ietf-moq-transport-19 §10.13), ANNOUNCE before draft 14.
 #[derive(Debug)]
@@ -12,11 +14,13 @@ pub struct PublishNamespaceMessage {
     /// `None` until draft 10
     request_id: Option<RequestId>,
     track_namespace: Namespace,
+    /// AUTHORIZATION TOKEN parameters, for the application to authorize the request
+    pub authorization_tokens: Vec<AuthorizationToken>,
 }
 
 impl PublishNamespaceMessage {
     pub fn new(request_id: Option<RequestId>, track_namespace: Namespace) -> Self {
-        Self { request_id, track_namespace }
+        Self { request_id, track_namespace, authorization_tokens: Vec::new() }
     }
 
     /// `None` until draft 10
@@ -44,7 +48,9 @@ impl ControlMessage for PublishNamespaceMessage {
             }
         }
         self.track_namespace.to_bytes(b, version)?;
-        MessageParams::new().to_bytes(b, version)
+        let mut params = MessageParams::new();
+        AuthorizationToken::put(&self.authorization_tokens, &mut params, version)?;
+        params.to_bytes(b, version)
     }
 
     fn from_body_bytes(b: &mut Reader<'_, Frame>, version: Version) -> Result<Self> {
@@ -56,9 +62,8 @@ impl ControlMessage for PublishNamespaceMessage {
         };
         let track_namespace = Namespace::from_bytes(b, version)?;
         let mut params = MessageParams::from_bytes(b, version)?;
-        // TODO authorization, until then tokens are ignored
-        params.take_all_bytes(Param::AuthorizationToken);
+        let authorization_tokens = AuthorizationToken::take(&mut params, version)?;
         params.finish(version)?;
-        Ok(Self { request_id, track_namespace })
+        Ok(Self { request_id, track_namespace, authorization_tokens })
     }
 }

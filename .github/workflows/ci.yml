@@ -24,6 +24,11 @@ jobs:
       - uses: DeterminateSystems/flake-checker-action@v12
       - name: Check
         run: nix develop -c ./check.sh
+      - name: Bindings
+        run: nix develop .#bindings -c bindings/run-examples.sh
+      - name: Browser
+        if: runner.os == 'Linux'
+        run: nix develop .#browser -c transport/wasm/run-test.sh
       - name: Nix Build
         run: nix build -L
       - uses: actions/upload-artifact@v4

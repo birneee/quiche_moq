@@ -3,13 +3,12 @@ name = "moq_object_cache"
 version = "0.1.0"
 edition = "2024"
 license.workspace = true
-description = "In-memory caches reassembling and storing MoQ objects by location"
+description = "A cache of MoQ objects with all their metadata: one copy per object, for any number of readers"
 readme = "README.md"
 repository.workspace = true
 keywords = ["moq", "quic", "media", "streaming", "webtransport"]
 
 [dev-dependencies]
-rstest = { workspace = true }
 criterion = { version = "0.5", features = ["html_reports"] }
 
 [[bench]]
@@ -18,4 +17,3 @@ harness = false
 
 [dependencies]
 moq_wire = { workspace = true }
-web-time = { workspace = true }

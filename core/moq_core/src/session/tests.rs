@@ -2,13 +2,13 @@ use super::*;
 use alloc::sync::Arc;
 
 use crate::test_utils::{find_event, init_mock_pipe, next_publish, next_publish_namespace, next_request, next_subscribe, subscribe_response, subscribed_track};
-use moq_wire::{MOQ_VERSION_DRAFT_10, MOQ_VERSION_DRAFT_16};
+use moq_wire::{DEFAULT_PUBLISHER_PRIORITY, DEFAULT_SUBSCRIBER_PRIORITY, MOQ_VERSION_DRAFT_10, MOQ_VERSION_DRAFT_16};
 
 
 /// Resets written-but-unsent streams, leaves delivered ones alone.
 #[test]
 fn cancel_unfinished_streams_resets_written_but_undelivered() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_mock_pipe(config);
     let track_alias = subscribed_track(&mut p);
     let kvps = KeyValuePairs::new();
@@ -43,7 +43,7 @@ fn cancel_unfinished_streams_resets_written_but_undelivered() {
 /// The Subgroup header carries the object's publisher priority, 128 unless given (draft-ietf-moq-transport-18 §12.4).
 #[test]
 fn publisher_priority_reaches_the_subscriber() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_mock_pipe(config);
     let track_alias = subscribed_track(&mut p);
     for (subgroup_id, object, expected) in [(0, OutgoingObject::new(Location { group: 0, object: 0 }, 0, 1), 128), (1, OutgoingObject { publisher_priority: 7, ..OutgoingObject::new(Location { group: 0, object: 1 }, 1, 1) }, 7)] {
@@ -61,7 +61,7 @@ fn publisher_priority_reaches_the_subscriber() {
 /// An object without payload carries its Object Status (draft-ietf-moq-transport-18 §11.2.1.1).
 #[test]
 fn object_status_reaches_the_subscriber() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_mock_pipe(config);
     let track_alias = subscribed_track(&mut p);
     let end = Location { group: 0, object: 3 };
@@ -75,7 +75,7 @@ fn object_status_reaches_the_subscriber() {
 /// An undefined Object Status is a PROTOCOL_VIOLATION (draft-ietf-moq-transport-18 §11.2.1.1).
 #[test]
 fn undefined_object_status_closes_the_session() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_mock_pipe(config);
     let track_alias = subscribed_track(&mut p);
     assert!(track_alias.0 < 64, "single byte varint");
@@ -90,7 +90,7 @@ fn undefined_object_status_closes_the_session() {
 /// An Object sent in a datagram arrives whole (draft-ietf-moq-transport-18 §11.3).
 #[rstest::rstest]
 fn datagram_object_reaches_the_subscriber(#[values(&b"abc"[..], &b""[..])] sent: &[u8]) {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_mock_pipe(config);
     let track_alias = subscribed_track(&mut p);
     let kvps = KeyValuePairs::new();
@@ -103,14 +103,29 @@ fn datagram_object_reaches_the_subscriber(#[values(&b"abc"[..], &b""[..])] sent:
         if l == location && payload == sent), "{event:?}");
 }
 
+/// The datagrams of drafts 7 to 13 (e.g. draft-ietf-moq-transport-10 §9.2).
+#[rstest::rstest]
+fn datagram_object_reaches_the_subscriber_before_draft_14(#[values(7, 10, 13)] draft: u8) {
+    let version = Version::from_draft(draft).unwrap();
+    let mut p = init_mock_pipe(Config { version_negotiation: VersionNegotiation::only(version), ..Config::default() });
+    let track_alias = subscribed_track(&mut p);
+    let kvps = KeyValuePairs::new();
+    let location = Location { group: 2, object: 4 };
+    let object = OutgoingDatagram { location, publisher_priority: 7, end_of_group: false, status: ObjectStatus::Normal, properties: &kvps, received_at: None, payload: b"abc" };
+    p.server.send_datagram_obj(track_alias, object, &mut p.server_t).unwrap();
+    p.advance();
+    let event = p.client.recv_new_obj_hdr(track_alias, &mut p.client_t);
+    assert!(matches!(event, Ok(RecvObjHdr::Datagram { location: l, publisher_priority: 7, ref payload, .. }) if l == location && payload == b"abc"), "{event:?}");
+}
+
 /// A datagram without a Publisher Priority inherits the track's DEFAULT PUBLISHER PRIORITY
 /// (draft-ietf-moq-transport-18 §12.4).
 #[test]
 fn datagram_inherits_the_default_publisher_priority() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_mock_pipe(config);
     let properties = KeyValuePairs::new().with(KeyValuePair::Varint(moq_wire::property::DEFAULT_PUBLISHER_PRIORITY, 7));
-    let publication = p.server.publish_track("n1--t1".parse().unwrap(), properties, true, None, &mut p.server_t).unwrap();
+    let publication = p.server.publish_track("n1--t1".parse().unwrap(), properties, PublishOptions::default(), &mut p.server_t).unwrap();
     let track_alias = publication.track_alias();
     p.advance();
     let request = next_publish(&mut p.client);
@@ -122,12 +137,31 @@ fn datagram_inherits_the_default_publisher_priority() {
     assert!(matches!(event, Ok(RecvObjHdr::Datagram { publisher_priority: 7, .. })), "{event:?}");
 }
 
+/// So does a Subgroup whose header leaves it out (draft-ietf-moq-transport-18 §11.4.2, §12.4).
+#[test]
+fn subgroup_inherits_the_default_publisher_priority() {
+    let mut p = init_mock_pipe(Config::pinned(MOQ_VERSION_DRAFT_16));
+    let properties = KeyValuePairs::new().with(KeyValuePair::Varint(moq_wire::property::DEFAULT_PUBLISHER_PRIORITY, 7));
+    let publication = p.server.publish_track("n1--t1".parse().unwrap(), properties, PublishOptions::default(), &mut p.server_t).unwrap();
+    let track_alias = publication.track_alias();
+    p.advance();
+    let request = next_publish(&mut p.client);
+    let _subscription = p.client.accept_request(request, crate::PublishOk::default(), &mut p.client_t).unwrap();
+    let stream_id = p.server_t.open_uni_stream().unwrap();
+    // SUBGROUP_HEADER with DEFAULT_PRIORITY (0x20): group 2, subgroup 3; object 0 without properties, 1 byte
+    let alias = u8::try_from(track_alias.0).unwrap();
+    p.server_t.send_stream(stream_id, &[0x35, alias, 2, 3, 0, 0, 1, b'x'], true).unwrap();
+    p.advance();
+    let event = p.client.recv_new_obj_hdr(track_alias, &mut p.client_t);
+    assert!(matches!(event, Ok(RecvObjHdr::Header { publisher_priority: 7, subgroup_id: 3, .. })), "{event:?}");
+}
+
 /// A datagram arriving before the PUBLISH of its track waits for it (draft-ietf-moq-transport-18 §11.3).
 #[test]
 fn datagram_before_its_track_waits_for_it() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_mock_pipe(config);
-    let publication = p.server.publish_track("n1--t1".parse().unwrap(), KeyValuePairs::new(), true, None, &mut p.server_t).unwrap();
+    let publication = p.server.publish_track("n1--t1".parse().unwrap(), KeyValuePairs::new(), PublishOptions::default(), &mut p.server_t).unwrap();
     let track_alias = publication.track_alias();
     let datagram = ObjectDatagram { track_alias, location: Location { group: 0, object: 1 }, publisher_priority: Some(9), end_of_group: false, properties: KeyValuePairs::new(), status: None };
     p.server_t.send_datagram(&datagram.encode(b"x", MOQ_VERSION_DRAFT_16).unwrap()).unwrap();
@@ -145,7 +179,7 @@ fn datagram_before_its_track_waits_for_it() {
 /// draft-ietf-moq-transport-18 §11.3.1: an invalid Type is a PROTOCOL_VIOLATION
 #[test]
 fn malformed_datagram_closes_the_session() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_mock_pipe(config);
     subscribed_track(&mut p);
     p.server_t.send_datagram(&[0x22, 0, 0, 0, 128, 3]).unwrap();
@@ -156,7 +190,7 @@ fn malformed_datagram_closes_the_session() {
 /// Out of tokens, padding requests a wakeup via `timeout()`.
 #[test]
 fn rate_limited_padding_requests_wakeup() {
-    let mut config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let mut config = Config::pinned(MOQ_VERSION_DRAFT_16);
     // 1200-byte packet every 4.8ms.
     config.padding_stream_max_bytes_per_sec = Some(250_000);
     let mut p = init_mock_pipe(config);
@@ -173,7 +207,7 @@ fn rate_limited_padding_requests_wakeup() {
 /// finished: more objects may exist (draft-16 §10.4.3).
 #[test]
 fn recv_reports_subgroup_reset() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_mock_pipe(config);
     let track_alias = subscribed_track(&mut p);
 
@@ -195,7 +229,7 @@ fn recv_reports_subgroup_reset() {
 /// a SUBSCRIBE is valid, a skipped ID is not.
 #[test]
 fn peer_request_ids_are_consecutive_across_request_types() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_mock_pipe(config);
     subscribed_track(&mut p);
 
@@ -213,7 +247,7 @@ fn peer_request_ids_are_consecutive_across_request_types() {
 /// none (a REQUEST_ERROR must not drop a track with alias == request id).
 #[test]
 fn pending_subscribe_has_no_alias_from_draft_12() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_mock_pipe(config);
     let subscription = p.client
         .subscribe(&"n1--t1".parse().unwrap(), SubscribeOptions::default(), &mut p.client_t)
@@ -226,7 +260,7 @@ fn pending_subscribe_has_no_alias_from_draft_12() {
 /// alias happens to equal the request id.
 #[test]
 fn request_error_leaves_unrelated_track_alone() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_mock_pipe(config);
     let subscription = p.client
         .subscribe(&"n1--t1".parse().unwrap(), SubscribeOptions::default(), &mut p.client_t)
@@ -245,7 +279,7 @@ fn request_error_leaves_unrelated_track_alone() {
 /// Streams the publisher opens after an UNSUBSCRIBE are stopped too.
 #[test]
 fn late_stream_of_dropped_track_is_dropped() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_mock_pipe(config);
     let track_alias = subscribed_track(&mut p);
     let subscription = p.subscriptions.pop().unwrap();
@@ -312,9 +346,9 @@ fn invalid_forward_in_request_update_closes_session() {
 /// A rejected PUBLISH stops the streams that already arrived for it.
 #[test]
 fn rejected_publish_drops_its_streams() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_mock_pipe(config);
-    let publication = p.server.publish_track("n1--t1".parse().unwrap(), KeyValuePairs::new(), true, None, &mut p.server_t).unwrap();
+    let publication = p.server.publish_track("n1--t1".parse().unwrap(), KeyValuePairs::new(), PublishOptions::default(), &mut p.server_t).unwrap();
     let track_alias = publication.track_alias();
     p.advance();
     let request = next_publish(&mut p.client);
@@ -322,11 +356,11 @@ fn rejected_publish_drops_its_streams() {
     assert!(p.client.dropped_aliases.contains_key(&track_alias));
 }
 
-/// The mock ignores STOP_SENDING like moq_web/moq_tokio: a dropped
+/// The mock ignores STOP_SENDING like a browser: a dropped
 /// stream's remaining bytes must be discarded, not parsed as a new stream.
 #[test]
 fn dropped_stream_is_drained_not_reparsed() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_mock_pipe(config);
     let track_alias = subscribed_track(&mut p);
     let loc = Location { group: 0, object: 0 };
@@ -349,7 +383,7 @@ fn dropped_stream_is_drained_not_reparsed() {
 
 #[test]
 fn request_ids_over_the_limit_and_out_of_order_are_distinguished() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_mock_pipe(config);
     subscribed_track(&mut p);
     let limit = p.server.out_max_request_id;
@@ -403,7 +437,7 @@ fn request_id_limit_is_raised_before_it_runs_out() {
 
 #[test]
 fn decreasing_max_request_id_closes_session() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_mock_pipe(config);
     let cm = ControlMessageEnum::MaxRequestId(MaxRequestIdMessage { max_request_id: RequestId(0) });
     p.server.send_control_message(&mut p.server_t, &cm);
@@ -424,7 +458,7 @@ fn unexpected_setup_closes_session(#[case] setup: ControlMessageEnum) {
 /// Streams of an unsubscribed track are stopped, not left unread.
 #[test]
 fn unsubscribe_drops_track_streams() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_mock_pipe(config);
     let track_alias = subscribed_track(&mut p);
     let loc = Location { group: 0, object: 0 };
@@ -440,7 +474,7 @@ fn unsubscribe_drops_track_streams() {
 
 #[test]
 fn zero_length_object_is_sent_and_received() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_mock_pipe(config);
     let track_alias = subscribed_track(&mut p);
     let kvps = KeyValuePairs::new();
@@ -461,7 +495,7 @@ fn zero_length_object_is_sent_and_received() {
 /// A FIN declares the subgroup complete, it can't continue afterwards.
 #[test]
 fn send_after_fin_is_rejected() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_mock_pipe(config);
     let track_alias = subscribed_track(&mut p);
     let kvps = KeyValuePairs::new();
@@ -476,7 +510,7 @@ fn send_after_fin_is_rejected() {
 
 #[test]
 fn request_update_for_ended_subscription_is_rejected() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_mock_pipe(config);
     subscribed_track(&mut p);
     // the publisher ends it while the update is in flight
@@ -493,7 +527,7 @@ fn request_update_for_ended_subscription_is_rejected() {
 /// An object sent between sweeps still bounds `timeout()`.
 #[test]
 fn timeout_covers_object_sent_after_sweep() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_mock_pipe(config);
     let subscription = p.client
         .subscribe(&"n1--t1".parse().unwrap(), SubscribeOptions { delivery_timeout: Some(10_000), ..Default::default() }, &mut p.client_t)
@@ -524,7 +558,7 @@ fn unknown_data_stream_type_closes_session() {
 
 #[test]
 fn malformed_object_header_closes_session() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_mock_pipe(config);
     let track_alias = subscribed_track(&mut p);
     assert!(track_alias < TrackAlias(64), "single byte varint");
@@ -550,7 +584,7 @@ fn ended_control_stream_closes_session() {
 /// Header type 0x13 encodes the Subgroup ID as the first Object ID.
 #[test]
 fn recv_subgroup_id_from_first_object() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_mock_pipe(config);
     let track_alias = subscribed_track(&mut p);
     assert!(track_alias < TrackAlias(64), "single byte varint");
@@ -569,7 +603,7 @@ fn recv_subgroup_id_from_first_object() {
 /// new header, so the app can restart the object it canceled.
 #[test]
 fn object_resent_after_reset_is_surfaced_again() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_mock_pipe(config);
     let track_alias = subscribed_track(&mut p);
     let kvps = KeyValuePairs::new();
@@ -597,7 +631,7 @@ fn object_resent_after_reset_is_surfaced_again() {
 /// takes over, continuing after the bytes already read.
 #[test]
 fn reset_object_completes_from_new_stream() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_mock_pipe(config);
     let track_alias = subscribed_track(&mut p);
     let kvps = KeyValuePairs::new();
@@ -627,7 +661,7 @@ fn reset_object_completes_from_new_stream() {
 /// continue on a new one.
 #[test]
 fn fin_mid_object_resets_and_subgroup_continues() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_mock_pipe(config);
     let track_alias = subscribed_track(&mut p);
     let kvps = KeyValuePairs::new();
@@ -652,7 +686,7 @@ fn fin_mid_object_resets_and_subgroup_continues() {
 /// timeout while it waits for the next object of its subgroup.
 #[test]
 fn delivery_timeout_spares_idle_stream() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_mock_pipe(config);
     let subscription = p.client
         .subscribe(&"n1--t1".parse().unwrap(), SubscribeOptions { delivery_timeout: Some(10), ..Default::default() }, &mut p.client_t)
@@ -679,10 +713,107 @@ fn delivery_timeout_spares_idle_stream() {
     assert!(!matches!(raw, Err(StreamError::StreamReset(_))), "idle stream must not be reset: {raw:?}");
 }
 
+/// A FIN'd subgroup expires by SUBGROUP_DELIVERY_TIMEOUT: the session wakes up for it right away, without
+/// waiting for its next sweep (draft-ietf-moq-transport-18 §8).
+#[test]
+fn a_finished_subgroup_wakes_up_for_its_delivery_timeout() {
+    let mut p = init_mock_pipe(Config::pinned(moq_wire::MOQ_VERSION_DRAFT_18));
+    let options = SubscribeOptions { subgroup_delivery_timeout: Some(100), ..Default::default() };
+    let _subscription = p.client.subscribe(&"n1--t1".parse().unwrap(), options, &mut p.client_t).unwrap();
+    p.advance();
+    let request = next_subscribe(&mut p.server);
+    let publication = p.server.accept_request(request, SubscribeOk::default(), &mut p.server_t).unwrap();
+    let track_alias = publication.track_alias();
+    p.advance();
+    let loc = Location { group: 0, object: 0 };
+    p.server.send_obj_hdr(track_alias, OutgoingObject { received_at: Some(p.now), ..OutgoingObject::new(loc, 0, 1) }, &mut p.server_t).unwrap();
+    p.server.send_obj_pld(track_alias, loc, b"a", &mut p.server_t).unwrap();
+    p.advance();
+    assert_eq!(p.server.timeout_at(), None, "no object timeout");
+    p.server.fin_send_subgroup(track_alias, 0, 0, &mut p.server_t);
+    let wake = p.server.timeout_at().expect("a wake-up for the FIN'd subgroup");
+    assert!(wake <= p.now + Duration::from_millis(100) + STREAM_SWEEP_INTERVAL, "{wake:?}");
+}
+
+/// draft-ietf-moq-transport-19 §8: the publisher's timeouts are Track Properties, of the subscriber's and the
+/// publisher's the smaller applies, zero is none. The subscriber gets the properties as they are.
+#[test]
+fn the_publishers_delivery_timeout_is_a_track_property() {
+    use moq_wire::property::OBJECT_DELIVERY_TIMEOUT;
+    let unknown = KeyValuePair::Varint(moq_wire::VarintKey::new(0x1F3C), 7);
+    for (subscribers, publishers, expected) in [(None, Some(20), Some(20)), (Some(50), Some(20), Some(20)), (Some(10), Some(20), Some(10)), (Some(0), Some(20), Some(20)), (Some(10), Some(0), Some(10)), (None, None, None)] {
+        let mut p = init_mock_pipe(Config::pinned(MOQ_VERSION_DRAFT_16));
+        let options = SubscribeOptions { delivery_timeout: subscribers, ..Default::default() };
+        let subscription = p.client.subscribe(&"n1--t1".parse().unwrap(), options, &mut p.client_t).unwrap();
+        p.advance();
+        let request = next_subscribe(&mut p.server);
+        let track_properties: KeyValuePairs = publishers.map(|ms| KeyValuePair::Varint(OBJECT_DELIVERY_TIMEOUT, ms)).into_iter().chain([unknown.clone()]).collect();
+        let ok = SubscribeOk { largest_location: None, track_properties: track_properties.clone() };
+        let publication = p.server.accept_request(request, ok, &mut p.server_t).unwrap();
+        assert_eq!(p.server.subscription_delivery_timeout(publication.track_alias()), expected.map(Duration::from_millis), "{subscribers:?} and {publishers:?}");
+        p.advance();
+        let (_, message) = subscribe_response(&mut p.client, subscription.request_id()).unwrap().unwrap();
+        assert_eq!(message.track_properties(), &track_properties);
+    }
+}
+
+/// draft-ietf-moq-transport-19 §8: a timeout on the first object of a subgroup overrides the track's for that
+/// subgroup, on a later object it is ignored.
+#[test]
+fn a_subgroups_first_object_overrides_the_publishers_delivery_timeout() {
+    use moq_wire::property::OBJECT_DELIVERY_TIMEOUT;
+    let timeout = |ms| KeyValuePairs::new().with(KeyValuePair::Varint(OBJECT_DELIVERY_TIMEOUT, ms));
+    let mut p = init_mock_pipe(Config::pinned(MOQ_VERSION_DRAFT_16));
+    let subscription = p.client.subscribe(&"n1--t1".parse().unwrap(), SubscribeOptions::default(), &mut p.client_t).unwrap();
+    p.advance();
+    let request = next_subscribe(&mut p.server);
+    let publication = p.server.accept_request(request, SubscribeOk { largest_location: None, track_properties: timeout(100) }, &mut p.server_t).unwrap();
+    let track_alias = publication.track_alias();
+    p.advance();
+    subscribe_response(&mut p.client, subscription.request_id()).unwrap().unwrap();
+
+    let old = Some(p.now);
+    p.now += Duration::from_millis(50);
+    p.advance();
+    let send = |p: &mut crate::test_utils::MockPipe, group, object, subgroup_id, properties: &KeyValuePairs| {
+        let header = OutgoingObject { properties: Some(properties), received_at: old, ..OutgoingObject::new(Location { group, object }, subgroup_id, 0) };
+        p.server.send_obj_hdr(track_alias, header, &mut p.server_t)
+    };
+    // 50 ms old: within the track's 100 ms, beyond a subgroup's own 20 ms
+    send(&mut p, 0, 0, 0, &KeyValuePairs::new()).unwrap();
+    assert!(matches!(send(&mut p, 0, 0, 1, &timeout(20)), Err(Error::ObjectExpired)));
+    // not on a subgroup's first object
+    send(&mut p, 0, 1, 0, &timeout(20)).unwrap();
+    // a longer one of its own, zero for none
+    p.now += Duration::from_millis(100);
+    p.advance();
+    assert!(matches!(send(&mut p, 1, 0, 0, &KeyValuePairs::new()), Err(Error::ObjectExpired)));
+    send(&mut p, 1, 0, 1, &timeout(500)).unwrap();
+    send(&mut p, 1, 0, 2, &timeout(0)).unwrap();
+}
+
+/// draft-ietf-moq-transport-14 §9.8: until draft 14 SUBSCRIBE_OK tells the order the subscription is delivered
+/// in, the subscriber's if it asked for one.
+#[test]
+fn subscribe_ok_until_draft_14_tells_the_group_order_used() {
+    for (requested, used) in [(Some(GroupOrder::Descending), GroupOrder::Descending), (Some(GroupOrder::Ascending), GroupOrder::Ascending), (None, GroupOrder::Ascending)] {
+        let mut p = init_mock_pipe(Config { version_negotiation: VersionNegotiation::only(moq_wire::MOQ_VERSION_DRAFT_14), ..Config::default() });
+        let options = SubscribeOptions { group_order: requested, ..Default::default() };
+        let subscription = p.client.subscribe(&"n1--t1".parse().unwrap(), options, &mut p.client_t).unwrap();
+        p.advance();
+        let request = next_subscribe(&mut p.server);
+        assert_eq!(request.message().group_order, requested);
+        let _publication = p.server.accept_request(request, SubscribeOk::default(), &mut p.server_t).unwrap();
+        p.advance();
+        let (_, message) = subscribe_response(&mut p.client, subscription.request_id()).unwrap().unwrap();
+        assert_eq!(message.group_order(), Some(used));
+    }
+}
+
 /// draft-19 §12.9: an object must not carry two Prior Object ID Gaps.
 #[test]
 fn send_obj_hdr_rejects_second_prior_object_id_gap() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_mock_pipe(config);
     let track_alias = subscribed_track(&mut p);
     let with_gap = KeyValuePairs::new().with(KeyValuePair::Varint(moq_wire::property::PRIOR_OBJECT_ID_GAP, 1));
@@ -697,7 +828,7 @@ fn send_obj_hdr_rejects_second_prior_object_id_gap() {
 /// forgotten, and reading a fully read object is `Done`, not a panic.
 #[test]
 fn recv_forgets_object_once_stream_moves_on() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_mock_pipe(config);
     let track_alias = subscribed_track(&mut p);
     let kvps = KeyValuePairs::new();
@@ -726,7 +857,7 @@ fn recv_forgets_object_once_stream_moves_on() {
 /// An open, drained subgroup stream must not hide a complete object on a later one.
 #[test]
 fn recv_new_obj_hdr_not_blocked_by_open_stream() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_mock_pipe(config);
     let track_alias = subscribed_track(&mut p);
     let kvps = KeyValuePairs::new();
@@ -768,7 +899,7 @@ fn recv_new_obj_hdr_not_blocked_by_open_stream() {
 ///   code passed in, not a hardcoded or dropped one
 #[test]
 fn cancel_send_obj_resets_stream_with_given_code() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_mock_pipe(config);
     let track_alias = subscribed_track(&mut p);
     let loc = Location { group: 0, object: 0 };
@@ -805,7 +936,7 @@ fn cancel_send_obj_resets_stream_with_given_code() {
 }
 
 fn d16_pipe() -> crate::test_utils::MockPipe {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     init_mock_pipe(config)
 }
 
@@ -939,7 +1070,7 @@ fn unsubscribe_after_publish_done_sends_nothing() {
 #[test]
 fn accepted_publish_receives_publish_done() {
     let mut p = d16_pipe();
-    let publication = p.server.publish_track("n1--t1".parse().unwrap(), KeyValuePairs::new(), true, None, &mut p.server_t).unwrap();
+    let publication = p.server.publish_track("n1--t1".parse().unwrap(), KeyValuePairs::new(), PublishOptions::default(), &mut p.server_t).unwrap();
     let (publish_request_id, track_alias) = (publication.request_id(), publication.track_alias());
     p.advance();
     let request = next_publish(&mut p.client);
@@ -957,7 +1088,7 @@ fn accepted_publish_receives_publish_done() {
 #[test]
 fn rejected_publish_ends_out_track() {
     let mut p = d16_pipe();
-    let publication = p.server.publish_track("n1--t1".parse().unwrap(), KeyValuePairs::new(), true, None, &mut p.server_t).unwrap();
+    let publication = p.server.publish_track("n1--t1".parse().unwrap(), KeyValuePairs::new(), PublishOptions::default(), &mut p.server_t).unwrap();
     let track_alias = publication.track_alias();
     p.advance();
     let request = next_publish(&mut p.client);
@@ -1055,7 +1186,7 @@ fn shared_drop_queue_is_send() {
 }
 
 fn d17_pipe() -> crate::test_utils::MockPipe {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(moq_wire::MOQ_VERSION_DRAFT_17), ..Config::default() };
+    let config = Config::pinned(moq_wire::MOQ_VERSION_DRAFT_17);
     init_mock_pipe(config)
 }
 
@@ -1064,9 +1195,9 @@ fn d17_pipe() -> crate::test_utils::MockPipe {
 fn draft_17_publish_without_a_stream_keeps_its_ids() {
     let mut p = d17_pipe();
     p.server_t.streams_blocked = true;
-    assert!(p.server.publish_track("n1--t1".parse().unwrap(), KeyValuePairs::new(), true, None, &mut p.server_t).is_err());
+    assert!(p.server.publish_track("n1--t1".parse().unwrap(), KeyValuePairs::new(), PublishOptions::default(), &mut p.server_t).is_err());
     p.server_t.streams_blocked = false;
-    let publication = p.server.publish_track("n1--t1".parse().unwrap(), KeyValuePairs::new(), true, None, &mut p.server_t).unwrap();
+    let publication = p.server.publish_track("n1--t1".parse().unwrap(), KeyValuePairs::new(), PublishOptions::default(), &mut p.server_t).unwrap();
     assert_eq!((publication.request_id(), publication.track_alias()), (RequestId(1), TrackAlias(0)));
 }
 
@@ -1131,12 +1262,34 @@ fn subscriber_priority_applies_per_egress_track() {
     send_object(&mut p, background, 0, 0);
     let stream_of = |p: &crate::test_utils::MockPipe, alias| p.server.out_tracks[&alias].open_streams.values().flatten().copied().next().unwrap();
     let (urgent_stream, background_stream) = (stream_of(&p, urgent), stream_of(&p, background));
-    assert_eq!(p.server_t.urgencies[&urgent_stream], object_urgency(10));
-    assert_eq!(p.server_t.urgencies[&background_stream], object_urgency(200));
+    assert_eq!(p.server_t.priorities[&urgent_stream], (object_urgency(10), DEFAULT_PUBLISHER_PRIORITY));
+    assert_eq!(p.server_t.priorities[&background_stream], (object_urgency(200), DEFAULT_PUBLISHER_PRIORITY));
 
     p.server.set_out_track_priority(background, 0, false, &mut p.server_t);
-    assert_eq!(p.server_t.urgencies[&background_stream], object_urgency(0), "re-prioritized while open");
-    assert_eq!(p.server_t.urgencies[&urgent_stream], object_urgency(10));
+    assert_eq!(p.server_t.priorities[&background_stream], (object_urgency(0), DEFAULT_PUBLISHER_PRIORITY), "re-prioritized while open");
+    assert_eq!(p.server_t.priorities[&urgent_stream], (object_urgency(10), DEFAULT_PUBLISHER_PRIORITY));
+}
+
+/// The streams of a track, among each other, by the publisher priority of their subgroup, also once the
+/// subscriber priority changes (draft-ietf-moq-transport-19 §7.2).
+#[test]
+fn subgroups_of_a_track_are_ordered_by_publisher_priority() {
+    let mut p = d16_pipe();
+    let track_alias = subscribed_track(&mut p);
+    for (subgroup_id, publisher_priority) in [(0, 10), (1, 200)] {
+        let object = OutgoingObject { publisher_priority, ..OutgoingObject::new(Location { group: 0, object: subgroup_id }, subgroup_id, 1) };
+        p.server.send_obj_hdr(track_alias, object, &mut p.server_t).unwrap();
+    }
+    let priorities = |p: &crate::test_utils::MockPipe| {
+        let mut priorities: Vec<(u8, u8)> = p.server.out_tracks[&track_alias].open_streams.values().flatten().map(|stream_id| p.server_t.priorities[stream_id]).collect();
+        priorities.sort();
+        priorities
+    };
+    let urgency = object_urgency(DEFAULT_SUBSCRIBER_PRIORITY);
+    assert_eq!(priorities(&p), [(urgency, 10), (urgency, 200)]);
+
+    p.server.set_out_track_priority(track_alias, 0, false, &mut p.server_t);
+    assert_eq!(priorities(&p), [(object_urgency(0), 10), (object_urgency(0), 200)]);
 }
 
 /// Draft 17 has no UNSUBSCRIBE: the subscriber cancels its request, the publisher ends the subscription.
@@ -1336,7 +1489,7 @@ fn duplicate_track_alias_closes_session() {
     let mut p = d16_pipe();
     let track_alias = subscribed_track(&mut p);
     p.server.next_out_track_alias = track_alias;
-    let _publication = p.server.publish_track("n1--t2".parse().unwrap(), KeyValuePairs::new(), true, None, &mut p.server_t).unwrap();
+    let _publication = p.server.publish_track("n1--t2".parse().unwrap(), KeyValuePairs::new(), PublishOptions::default(), &mut p.server_t).unwrap();
     p.advance();
     assert_eq!(p.client_t.closed_with, Some(SessionCloseCode::DuplicateTrackAlias));
 }
@@ -1509,7 +1662,7 @@ fn draft_17_stop_sending_alone_cancels_the_subscription() {
 /// Either peer sends SETUP as soon as it can, some clients wait for the server's (draft-ietf-moq-transport-18 §3.3).
 #[test]
 fn draft_17_server_sends_setup_before_the_clients() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(moq_wire::MOQ_VERSION_DRAFT_17), ..Config::default() };
+    let config = Config::pinned(moq_wire::MOQ_VERSION_DRAFT_17);
     let mut p = crate::test_utils::unconnected_mock_pipe(config.clone(), config);
     p.server.handle(&mut p.server_t, &[], p.now);
     p.deliver();
@@ -1521,7 +1674,7 @@ fn draft_17_server_sends_setup_before_the_clients() {
 /// A request stream read before the control stream waits for SETUP (draft-ietf-moq-transport-19 §3.3).
 #[test]
 fn draft_17_request_before_setup_waits_for_it() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(moq_wire::MOQ_VERSION_DRAFT_17), ..Config::default() };
+    let config = Config::pinned(moq_wire::MOQ_VERSION_DRAFT_17);
     let mut p = crate::test_utils::unconnected_mock_pipe(config.clone(), config);
     let subscription = subscribe(&mut p);
     let request_stream = p.client.control_channel.request_stream(subscription.request_id()).unwrap();
@@ -1535,7 +1688,7 @@ fn draft_17_request_before_setup_waits_for_it() {
 /// A data stream read before the uni control stream is told apart by its first byte, which it keeps (draft-ietf-moq-transport-19 §3.3).
 #[test]
 fn draft_17_data_stream_before_the_control_stream_is_told_apart() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(moq_wire::MOQ_VERSION_DRAFT_17), ..Config::default() };
+    let config = Config::pinned(moq_wire::MOQ_VERSION_DRAFT_17);
     let mut p = crate::test_utils::unconnected_mock_pipe(config.clone(), config);
     let padding_stream = p.client_t.open_uni_stream().unwrap();
     let mut ty = vec![];
@@ -1670,6 +1823,58 @@ fn draft_19_range_filters(#[case] max_filter_ranges: u64, #[case] accepted: bool
     assert_eq!(sent, [0, 1, 5, 6]);
 }
 
+/// A REQUEST_UPDATE replaces the Range Filters it names, removes them by Length 0 and keeps the others
+/// (draft-ietf-moq-transport-19 §5.1.3).
+#[test]
+fn request_update_replaces_range_filters() {
+    use moq_wire::range_filter::{RangeFilter, RangeFilterKind, RangeFilters};
+    let version = moq_wire::MOQ_VERSION_DRAFT_19;
+    let mut p = init_mock_pipe(Config { version_negotiation: VersionNegotiation::only(version), max_filter_ranges: 2, ..Config::default() });
+    let subscription = p.client.subscribe(&"n1--t1".parse().unwrap(), SubscribeOptions::default(), &mut p.client_t).unwrap();
+    p.advance();
+    let request = next_subscribe(&mut p.server);
+    let publication = p.server.accept_request(request, SubscribeOk::default(), &mut p.server_t).unwrap();
+    let track_alias = publication.track_alias();
+    p.advance();
+    let mut group = 0;
+    let mut sent = |p: &mut crate::test_utils::MockPipe| -> Vec<(u64, u64)> {
+        group += 1;
+        let objects = [(0, 0), (1, 0), (2, 1), (3, 1)];
+        objects.into_iter().filter(|&(object, subgroup_id)| p.server.send_obj_hdr(track_alias, OutgoingObject::new(Location { group, object }, subgroup_id, 0), &mut p.server_t).is_ok()).collect()
+    };
+    let update = |p: &mut crate::test_utils::MockPipe, range_filters: RangeFilters| {
+        let request_id = p.client.request_update_range_filters(&subscription, range_filters, &mut p.client_t).unwrap();
+        p.advance();
+        if let Some(IncomingRequest::RequestUpdate(update)) = next_request(&mut p.server) {
+            p.server.accept_request(update, None, &mut p.server_t).unwrap();
+        }
+        p.advance();
+        find_event(&mut p.client, |event| match event {
+            Event::RequestUpdateOk { request_id: id, .. } if id == request_id => Some(true),
+            Event::RequestFailed { request_id: id, .. } if id == request_id => Some(false),
+            _ => None,
+        })
+    };
+    let filter = |kind, ranges: &[(u64, Option<u64>)]| RangeFilter { set_id: 0, kind, ranges: ranges.to_vec() };
+    let filters = |filters: &[RangeFilter]| RangeFilters::new(filters, version).unwrap();
+    assert_eq!(sent(&mut p), [(0, 0), (1, 0), (2, 1), (3, 1)]);
+
+    assert_eq!(update(&mut p, filters(&[filter(RangeFilterKind::ObjectId, &[(1, None)])])), Some(true));
+    assert_eq!(sent(&mut p), [(1, 0), (2, 1), (3, 1)]);
+    // another parameter: the first stays
+    assert_eq!(update(&mut p, filters(&[filter(RangeFilterKind::Subgroup, &[(1, Some(1))])])), Some(true));
+    assert_eq!(sent(&mut p), [(2, 1), (3, 1)]);
+    // replaced
+    assert_eq!(update(&mut p, filters(&[filter(RangeFilterKind::ObjectId, &[(3, None)])])), Some(true));
+    assert_eq!(sent(&mut p), [(3, 1)]);
+    // more ranges than MAX_FILTER_RANGES together: refused, nothing changes
+    assert_eq!(update(&mut p, filters(&[filter(RangeFilterKind::ObjectId, &[(0, Some(0)), (3, None)])])), Some(false));
+    assert_eq!(sent(&mut p), [(3, 1)]);
+    // removed
+    assert_eq!(update(&mut p, RangeFilters::removing(&[RangeFilterKind::Subgroup, RangeFilterKind::ObjectId])), Some(true));
+    assert_eq!(sent(&mut p), [(0, 0), (1, 0), (2, 1), (3, 1)]);
+}
+
 /// A request stream of an unknown type is reset, the session stays (draft-ietf-moq-transport-18 §3.3);
 /// a SUBSCRIBE_NAMESPACE is a request answered by REQUEST_OK, then NAMESPACE.
 #[test]
@@ -1693,7 +1898,7 @@ fn subscribe_namespace_is_a_request_unknown_requests_are_reset() {
     let read = p.client_t.recv_stream(unknown, &mut buf);
     assert!(matches!(read, Err(StreamError::StreamReset(_))), "{read:?}, closed with {:?}", p.server_t.closed_with);
 
-    let subscribe_namespace = moq_wire::control_message::SubscribeNamespaceMessage { request_id: RequestId(0), prefix: moq_wire::NamespaceTuple::new(vec![b"n1".to_vec()]).unwrap() };
+    let subscribe_namespace = moq_wire::control_message::SubscribeNamespaceMessage { request_id: RequestId(0), prefix: moq_wire::NamespaceTuple::new(vec![b"n1".to_vec()]).unwrap(), options: Default::default(), forward: true, authorization_tokens: Vec::new() };
     let mut bytes = vec![];
     moq_wire::ToBytes::to_bytes(&ControlMessageEnum::SubscribeNamespace(subscribe_namespace), &mut version.writer(&mut bytes), version).unwrap();
     let stream_id = p.client_t.open_bidi_stream().unwrap();
@@ -1713,13 +1918,238 @@ fn subscribe_namespace_is_a_request_unknown_requests_are_reset() {
     assert_eq!(&buf[request_ok_len..len], [0x8, 0, 3, 1, 1, b'a']);
 }
 
+/// From draft 16 SUBSCRIBE_NAMESPACE takes a stream of its own, answered there by REQUEST_OK and NAMESPACE.
+/// Asking for PUBLISH in drafts 16 and 17 is refused (draft-ietf-moq-transport-16 §9.25).
+#[rstest::rstest]
+fn subscribe_namespace_is_answered_on_its_stream(
+    #[values(MOQ_VERSION_DRAFT_16, moq_wire::MOQ_VERSION_DRAFT_17, moq_wire::MOQ_VERSION_DRAFT_18)] version: Version,
+    #[values(moq_wire::control_message::SubscribeOptions::Namespace, moq_wire::control_message::SubscribeOptions::Both)] options: moq_wire::control_message::SubscribeOptions,
+) {
+    use moq_wire::control_message::{SubscribeNamespaceMessage, SubscribeOptions};
+    if options != SubscribeOptions::Namespace && version.draft() >= 18 {
+        return;
+    }
+    let mut p = init_mock_pipe(Config { version_negotiation: VersionNegotiation::only(version), ..Config::default() });
+    let subscribe_namespace = SubscribeNamespaceMessage { request_id: RequestId(0), prefix: moq_wire::NamespaceTuple::new(vec![b"n1".to_vec()]).unwrap(), options, forward: true, authorization_tokens: Vec::new() };
+    let mut bytes = vec![];
+    moq_wire::ToBytes::to_bytes(&ControlMessageEnum::SubscribeNamespace(subscribe_namespace), &mut version.writer(&mut bytes), version).unwrap();
+    let stream_id = p.client_t.open_bidi_stream().unwrap();
+    p.client_t.send_stream(stream_id, &bytes, false).unwrap();
+    p.advance();
+    let mut buf = [0u8; 32];
+    if options != SubscribeOptions::Namespace {
+        assert!(next_request(&mut p.server).is_none());
+        p.deliver();
+        assert!(!p.server.closed, "{version}");
+        let len = p.client_t.recv_stream(stream_id, &mut buf).unwrap();
+        assert_eq!(buf[0], 0x5, "REQUEST_ERROR, {version}");
+        assert!(len > 0);
+        assert!(matches!(p.client_t.recv_stream(stream_id, &mut buf), Err(StreamError::Fin)), "{version}");
+        return;
+    }
+    let Some(IncomingRequest::SubscribeNamespace(request)) = next_request(&mut p.server) else { panic!("expected a SUBSCRIBE_NAMESPACE, {version}") };
+    let subscription = p.server.accept_request(request, (), &mut p.server_t).unwrap();
+    p.server.send_namespace(&subscription, moq_wire::NamespaceTuple::new(vec![b"a".to_vec()]).unwrap(), &mut p.server_t).unwrap();
+    p.deliver();
+    assert!(!p.server.closed, "{version}");
+    let len = p.client_t.recv_stream(stream_id, &mut buf).unwrap();
+    assert_eq!(buf[0], 0x7, "REQUEST_OK, {version}");
+    let request_ok_len = 3 + u16::from_be_bytes([buf[1], buf[2]]) as usize;
+    assert_eq!(&buf[request_ok_len..len], [0x8, 0, 3, 1, 1, b'a'], "NAMESPACE, {version}");
+}
+
+/// Our SUBSCRIBE_NAMESPACE names the published namespaces: by NAMESPACE from draft 16, by PUBLISH_NAMESPACE
+/// before (draft-ietf-moq-transport-15 §9.23, draft-ietf-moq-transport-18 §10.18), and ends by our unsubscribing.
+#[rstest::rstest]
+fn our_subscribe_namespace_names_the_namespaces(#[values(7, 11, 14, 15, 16, 17, 18, 19)] draft: u8) {
+    use moq_wire::NamespaceTuple;
+    let version = Version::from_draft(draft).unwrap();
+    let mut p = init_mock_pipe(Config { version_negotiation: VersionNegotiation::only(version), ..Config::default() });
+    let prefix = NamespaceTuple::new(vec![b"n1".to_vec()]).unwrap();
+    let suffix = NamespaceTuple::new(vec![b"a".to_vec()]).unwrap();
+    let subscribing = p.client.subscribe_namespace(prefix.clone(), &mut p.client_t).unwrap();
+    let our_id = subscribing.request_id();
+    p.advance();
+    let Some(IncomingRequest::SubscribeNamespace(request)) = next_request(&mut p.server) else { panic!("expected a SUBSCRIBE_NAMESPACE, draft {draft}") };
+    assert_eq!(request.message().prefix, prefix);
+    let subscription = p.server.accept_request(request, (), &mut p.server_t).unwrap();
+    p.server.send_namespace(&subscription, suffix.clone(), &mut p.server_t).unwrap();
+    p.advance();
+    assert!(find_event(&mut p.client, |e| matches!(e, Event::PrefixSubscriptionOk { request_id } if request_id == our_id).then_some(())).is_some(), "draft {draft}");
+    if draft >= 16 {
+        let named = find_event(&mut p.client, |e| match e { Event::Namespace { request_id, suffix } if request_id == our_id => Some(suffix), _ => None });
+        assert_eq!(named, Some(suffix), "draft {draft}");
+    } else {
+        let Some(IncomingRequest::PublishNamespace(announced)) = next_request(&mut p.client) else { panic!("expected a PUBLISH_NAMESPACE, draft {draft}") };
+        assert_eq!(announced.message().track_namespace(), &prefix.join(&suffix).unwrap());
+    }
+    p.client.unsubscribe_prefix(subscribing, &mut p.client_t);
+    p.advance();
+    let ended = find_event(&mut p.server, |e| match e { Event::PrefixSubscriptionEnded { request_id } => Some(request_id), _ => None });
+    assert_eq!(ended, Some(subscription.request_id()), "draft {draft}");
+    assert!(!p.server.closed && !p.client.closed, "draft {draft}");
+}
+
+/// A REQUEST_UPDATE moves our SUBSCRIBE_NAMESPACE to another prefix, which the publisher's application accepts or
+/// refuses as PREFIX_OVERLAP; unencodable before draft 18 (draft-ietf-moq-transport-18 §10.2.14).
+#[rstest::rstest]
+fn our_prefix_subscription_moves_by_request_update(#[values(17, 18, 19)] draft: u8, #[values(true, false)] accept: bool) {
+    use moq_wire::NamespaceTuple;
+    let version = Version::from_draft(draft).unwrap();
+    let mut p = init_mock_pipe(Config { version_negotiation: VersionNegotiation::only(version), ..Config::default() });
+    let subscribing = p.client.subscribe_namespace(NamespaceTuple::new(vec![b"n1".to_vec()]).unwrap(), &mut p.client_t).unwrap();
+    p.advance();
+    let Some(IncomingRequest::SubscribeNamespace(request)) = next_request(&mut p.server) else { panic!("expected a SUBSCRIBE_NAMESPACE, draft {draft}") };
+    let _subscription = p.server.accept_request(request, (), &mut p.server_t).unwrap();
+    p.advance();
+    let moved_to = NamespaceTuple::new(vec![b"n2".to_vec()]).unwrap();
+    let update_id = match p.client.update_prefix(&subscribing, moved_to.clone(), &mut p.client_t) {
+        Err(Error::Wire(moq_wire::Error::Unencodable(_))) if draft < 18 => return,
+        result => result.unwrap(),
+    };
+    p.advance();
+    let Some(IncomingRequest::RequestUpdate(update)) = next_request(&mut p.server) else { panic!("expected a REQUEST_UPDATE, draft {draft}") };
+    assert_eq!(update.message().track_namespace_prefix, Some(moved_to));
+    match accept {
+        true => p.server.accept_request(update, None, &mut p.server_t).unwrap(),
+        false => p.server.reject_request(update, RequestErrorCode::PrefixOverlap, &mut p.server_t).unwrap(),
+    }
+    p.advance();
+    let answer = find_event(&mut p.client, |e| match e {
+        Event::RequestUpdateOk { request_id, .. } if request_id == update_id => Some(Ok(())),
+        Event::RequestFailed { request_id, failure: RequestFailure::Rejected(error) } if request_id == update_id => Some(Err(error.error_code())),
+        _ => None,
+    });
+    assert_eq!(answer, Some(if accept { Ok(()) } else { Err(RequestErrorCode::PrefixOverlap) }), "draft {draft}");
+    assert!(!p.server.closed && !p.client.closed, "draft {draft}");
+}
+
+/// The Subscription parameters of a SUBSCRIBE_TRACKS are the defaults of its PUBLISHes' subscriptions
+/// (draft-ietf-moq-transport-19 §10.19.1).
+#[test]
+fn publish_takes_the_subscription_defaults_of_subscribe_tracks() {
+    use moq_wire::control_message::SubscriptionDefaults;
+    let mut p = init_mock_pipe(Config { version_negotiation: VersionNegotiation::only(moq_wire::MOQ_VERSION_DRAFT_19), ..Config::default() });
+    let defaults = SubscriptionDefaults { object_delivery_timeout: Some(300), ..SubscriptionDefaults::default() };
+    let publication = p.server.publish_track("n1--t1".parse().unwrap(), KeyValuePairs::new(), PublishOptions { defaults, ..PublishOptions::default() }, &mut p.server_t).unwrap();
+    assert_eq!(p.server.subscription_delivery_timeout(publication.track_alias()), Some(Duration::from_millis(300)));
+}
+
+/// Our SUBSCRIBE_TRACKS, by SUBSCRIBE_NAMESPACE for PUBLISH in drafts 16 and 17, carries its Forward State; the
+/// publisher ends it by its stream (draft-ietf-moq-transport-18 §10.19, draft-ietf-moq-transport-16 §9.25).
+#[rstest::rstest]
+fn our_subscribe_tracks_is_served(#[values(15, 16, 17, 18, 19)] draft: u8) {
+    use moq_wire::NamespaceTuple;
+    let version = Version::from_draft(draft).unwrap();
+    let mut p = init_mock_pipe(Config { version_negotiation: VersionNegotiation::only(version), ..Config::default() });
+    let prefix = NamespaceTuple::new(vec![b"n1".to_vec()]).unwrap();
+    let suffix = NamespaceTuple::new(vec![b"a".to_vec()]).unwrap();
+    let subscribing = match p.client.subscribe_tracks(prefix.clone(), false, &mut p.client_t) {
+        Err(Error::Wire(moq_wire::Error::Unsupported(_))) if draft < 16 => return,
+        result => result.unwrap(),
+    };
+    let our_id = subscribing.request_id();
+    p.advance();
+    let Some(IncomingRequest::SubscribeTracks(request)) = next_request(&mut p.server) else { panic!("expected a SUBSCRIBE_TRACKS, draft {draft}") };
+    assert_eq!((&request.message().prefix, request.message().forward), (&prefix, false));
+    let subscription = p.server.accept_request(request, (), &mut p.server_t).unwrap();
+    let blocked = p.server.send_publish_blocked(&subscription, suffix.clone(), b"t".to_vec(), &mut p.server_t);
+    assert_eq!(blocked.is_ok(), draft >= 18, "draft {draft}");
+    p.advance();
+    assert!(find_event(&mut p.client, |e| matches!(e, Event::PrefixSubscriptionOk { request_id } if request_id == our_id).then_some(())).is_some(), "draft {draft}");
+    if draft >= 18 {
+        let named = find_event(&mut p.client, |e| match e { Event::PublishBlocked { request_id, suffix, track_name } if request_id == our_id => Some((suffix, track_name)), _ => None });
+        assert_eq!(named, Some((suffix, b"t".to_vec())), "draft {draft}");
+    }
+    p.server.end_tracks_subscription(subscription, &mut p.server_t);
+    p.advance();
+    let ended = find_event(&mut p.client, |e| match e { Event::PrefixSubscriptionEnded { request_id } => Some(request_id), _ => None });
+    assert_eq!(ended, Some(our_id), "draft {draft}");
+    assert!(!p.server.closed && !p.client.closed, "draft {draft}");
+    drop(subscribing);
+}
+
+/// AUTHORIZATION TOKENs reach the application with the request; our MAX_AUTH_TOKEN_CACHE_SIZE is 0, so a
+/// registered alias overflows it and no alias is known (draft-ietf-moq-transport-19 §10.2.2).
+#[rstest::rstest]
+#[case(AuthorizationToken::UseValue { token_type: 1, value: b"t".to_vec() }, None)]
+#[case(AuthorizationToken::Register { alias: 1, token_type: 1, value: b"t".to_vec() }, Some(SessionCloseCode::AuthTokenCacheOverflow))]
+#[case(AuthorizationToken::UseAlias { alias: 1 }, Some(SessionCloseCode::UnknownAuthTokenAlias))]
+#[case(AuthorizationToken::Delete { alias: 1 }, Some(SessionCloseCode::UnknownAuthTokenAlias))]
+fn authorization_tokens_reach_the_application(#[case] token: AuthorizationToken, #[case] closed: Option<SessionCloseCode>) {
+    let version = moq_wire::MOQ_VERSION_DRAFT_19;
+    let mut p = init_mock_pipe(Config { version_negotiation: VersionNegotiation::only(version), ..Config::default() });
+    let subscribe = SubscribeMessage { authorization_tokens: vec![token.clone()], ..SubscribeMessage::new(RequestId(0), "n1--t1".parse().unwrap()) };
+    let mut bytes = vec![];
+    moq_wire::ToBytes::to_bytes(&ControlMessageEnum::Subscribe(subscribe), &mut version.writer(&mut bytes), version).unwrap();
+    let stream_id = p.client_t.open_bidi_stream().unwrap();
+    p.client_t.send_stream(stream_id, &bytes, false).unwrap();
+    p.advance();
+    match closed {
+        None => {
+            let Some(IncomingRequest::Subscribe(request)) = next_request(&mut p.server) else { panic!("expected a SUBSCRIBE") };
+            assert_eq!(request.message().authorization_tokens, [token]);
+        }
+        Some(code) => assert_eq!(p.server_t.closed_with, Some(code)),
+    }
+}
+
+/// Our requests carry the tokens `set_request_authorization` names (draft-ietf-moq-transport-19 §10.2.2).
+#[rstest::rstest]
+fn requests_carry_the_authorization_tokens(#[values(moq_wire::MOQ_VERSION_DRAFT_14, moq_wire::MOQ_VERSION_DRAFT_19)] version: Version) {
+    let mut p = init_mock_pipe(Config { version_negotiation: VersionNegotiation::only(version), ..Config::default() });
+    let token = AuthorizationToken::UseValue { token_type: 0, value: b"t".to_vec() };
+    p.client.set_request_authorization(vec![token.clone()]);
+    let _subscription = p.client.subscribe(&"n1--t1".parse().unwrap(), SubscribeOptions::default(), &mut p.client_t).unwrap();
+    let _announcement = p.client.publish_namespace("n2".parse().unwrap(), &mut p.client_t).unwrap();
+    p.advance();
+    // from draft 17 on streams of their own, in either order
+    for _ in 0..2 {
+        let tokens = match next_request(&mut p.server) {
+            Some(IncomingRequest::Subscribe(request)) => request.message().authorization_tokens.clone(),
+            Some(IncomingRequest::PublishNamespace(request)) => request.message().authorization_tokens.clone(),
+            _ => panic!("expected a SUBSCRIBE and a PUBLISH_NAMESPACE, {version}"),
+        };
+        assert_eq!(tokens, core::slice::from_ref(&token), "{version}");
+    }
+}
+
+/// A REGISTER the peer has no room for, ours has none, goes by value instead of overflowing its cache
+/// (draft-ietf-moq-transport-19 §10.2.2).
+#[test]
+fn a_registration_without_room_goes_by_value() {
+    let version = moq_wire::MOQ_VERSION_DRAFT_19;
+    let mut p = init_mock_pipe(Config { version_negotiation: VersionNegotiation::only(version), ..Config::default() });
+    p.client.set_request_authorization(vec![AuthorizationToken::Register { alias: 1, token_type: 0, value: b"t".to_vec() }]);
+    let _subscription = p.client.subscribe(&"n1--t1".parse().unwrap(), SubscribeOptions::default(), &mut p.client_t).unwrap();
+    p.advance();
+    assert_eq!(p.server_t.closed_with, None);
+    let Some(IncomingRequest::Subscribe(request)) = next_request(&mut p.server) else { panic!("expected a SUBSCRIBE") };
+    assert_eq!(request.message().authorization_tokens, [AuthorizationToken::UseValue { token_type: 0, value: b"t".to_vec() }]);
+}
+
+/// The client authorizes the session by tokens in its SETUP; referencing an alias there is a protocol violation
+/// (draft-ietf-moq-transport-19 §10.2.2, §10.3.1.4).
+#[rstest::rstest]
+#[case(AuthorizationToken::UseValue { token_type: 0, value: b"t".to_vec() }, None)]
+#[case(AuthorizationToken::Register { alias: 1, token_type: 0, value: b"t".to_vec() }, None)]
+#[case(AuthorizationToken::UseAlias { alias: 1 }, Some(SessionCloseCode::ProtocolViolation))]
+fn setup_carries_authorization_tokens(#[case] token: AuthorizationToken, #[case] closed: Option<SessionCloseCode>) {
+    let version = moq_wire::MOQ_VERSION_DRAFT_19;
+    let client = Config { version_negotiation: VersionNegotiation::only(version), authorization_tokens: vec![token], ..Config::default() };
+    let server = Config { version_negotiation: VersionNegotiation::only(version), ..Config::default() };
+    let mut p = crate::test_utils::connect_mock_pipe(client, server);
+    p.advance();
+    assert_eq!(p.server_t.closed_with, closed);
+}
+
 /// SUBSCRIBE_TRACKS is a request answered by REQUEST_OK, its PUBLISHes follow on their own streams
 /// (draft-ietf-moq-transport-18 §10.19).
 #[test]
 fn subscribe_tracks_is_answered_by_request_ok() {
     let version = moq_wire::MOQ_VERSION_DRAFT_18;
     let mut p = init_mock_pipe(Config { version_negotiation: VersionNegotiation::only(version), ..Config::default() });
-    let subscribe_tracks = moq_wire::control_message::SubscribeTracksMessage { request_id: RequestId(0), prefix: moq_wire::NamespaceTuple::new(vec![b"n1".to_vec()]).unwrap(), forward: false, group_order: None };
+    let subscribe_tracks = moq_wire::control_message::SubscribeTracksMessage { request_id: RequestId(0), prefix: moq_wire::NamespaceTuple::new(vec![b"n1".to_vec()]).unwrap(), forward: false, group_order: None, defaults: Default::default(), authorization_tokens: Vec::new() };
     let mut bytes = vec![];
     moq_wire::ToBytes::to_bytes(&ControlMessageEnum::SubscribeTracks(subscribe_tracks), &mut version.writer(&mut bytes), version).unwrap();
     let stream_id = p.client_t.open_bidi_stream().unwrap();
@@ -1742,11 +2172,12 @@ fn subscribe_tracks_is_answered_by_request_ok() {
     assert!(matches!(p.client_t.recv_stream(stream_id, &mut buf), Err(StreamError::Fin)));
 }
 
-/// TRACK_STATUS is answered with what a SUBSCRIBE_OK would name: TRACK_STATUS_OK in drafts 13 and 14,
+/// TRACK_STATUS is answered with what a SUBSCRIBE_OK would name: a TRACK_STATUS with its Status Code before
+/// draft 13, TRACK_STATUS_OK in drafts 13 and 14,
 /// a REQUEST_OK from draft 15, or the matching error.
 #[rstest::rstest]
 fn track_status_is_answered(
-    #[values(moq_wire::MOQ_VERSION_DRAFT_13, moq_wire::MOQ_VERSION_DRAFT_14, MOQ_VERSION_DRAFT_16, moq_wire::MOQ_VERSION_DRAFT_17, moq_wire::MOQ_VERSION_DRAFT_19)] version: Version,
+    #[values(moq_wire::MOQ_VERSION_DRAFT_07, moq_wire::MOQ_VERSION_DRAFT_10, moq_wire::MOQ_VERSION_DRAFT_11, moq_wire::MOQ_VERSION_DRAFT_12, moq_wire::MOQ_VERSION_DRAFT_13, moq_wire::MOQ_VERSION_DRAFT_14, MOQ_VERSION_DRAFT_16, moq_wire::MOQ_VERSION_DRAFT_17, moq_wire::MOQ_VERSION_DRAFT_19)] version: Version,
     #[values(true, false)] accept: bool,
 ) {
     let mut p = init_mock_pipe(Config { version_negotiation: VersionNegotiation::only(version), ..Config::default() });
@@ -1756,7 +2187,7 @@ fn track_status_is_answered(
     assert_eq!(request.message().namespace_trackname, "n1--t1".parse().unwrap());
     let largest = Location { group: 4, object: 2 };
     match accept {
-        true => p.server.accept_request(request, SubscribeOk { largest_location: Some(largest), max_cache_duration: None }, &mut p.server_t).unwrap(),
+        true => p.server.accept_request(request, SubscribeOk { largest_location: Some(largest), ..Default::default() }, &mut p.server_t).unwrap(),
         false => p.server.reject_request(request, RequestErrorCode::DoesNotExist, &mut p.server_t).unwrap(),
     }
     p.advance();
@@ -1776,12 +2207,13 @@ fn fetch_object(group: u64, object: u64, payload: &[u8]) -> moq_wire::fetch::Fet
         publisher_priority: 0,
         properties: KeyValuePairs::new(),
         payload_len: payload.len(),
+        status: moq_wire::object::ObjectStatus::Normal,
     })
 }
 
 /// A FETCH is answered with FETCH_OK and its objects on a fetch stream, read to its end (draft-ietf-moq-transport-19 §10.12).
 #[rstest::rstest]
-fn fetch_delivers_its_objects(#[values(moq_wire::MOQ_VERSION_DRAFT_15, MOQ_VERSION_DRAFT_16, moq_wire::MOQ_VERSION_DRAFT_17, moq_wire::MOQ_VERSION_DRAFT_19)] version: Version) {
+fn fetch_delivers_its_objects(#[values(moq_wire::MOQ_VERSION_DRAFT_07, moq_wire::MOQ_VERSION_DRAFT_08, moq_wire::MOQ_VERSION_DRAFT_11, moq_wire::MOQ_VERSION_DRAFT_14, moq_wire::MOQ_VERSION_DRAFT_15, MOQ_VERSION_DRAFT_16, moq_wire::MOQ_VERSION_DRAFT_17, moq_wire::MOQ_VERSION_DRAFT_19)] version: Version) {
     use moq_wire::control_message::{FetchKind, FetchRange};
     let mut p = init_mock_pipe(Config { version_negotiation: VersionNegotiation::only(version), ..Config::default() });
     let kind = FetchKind::Standalone { namespace_trackname: "n1--t1".parse().unwrap(), range: FetchRange { start: Location { group: 0, object: 0 }, end: Location { group: 2, object: 0 } } };
@@ -1789,7 +2221,7 @@ fn fetch_delivers_its_objects(#[values(moq_wire::MOQ_VERSION_DRAFT_15, MOQ_VERSI
     p.advance();
     let Some(IncomingRequest::Fetch(request)) = next_request(&mut p.server) else { panic!("expected a FETCH") };
     let end_location = Location { group: 1, object: 1 };
-    let response = p.server.accept_request(request, crate::FetchOk { end_of_track: false, end_location }, &mut p.server_t).unwrap();
+    let response = p.server.accept_request(request, crate::FetchOk { end_of_track: false, end_location, group_order: GroupOrder::Ascending }, &mut p.server_t).unwrap();
     let objects: [(u64, u64, &[u8]); 3] = [(0, 0, b"ab"), (0, 1, b"c"), (1, 0, b"def")];
     for (group, object, payload) in objects {
         p.server.send_fetch_entry(&response, &fetch_object(group, object, payload), &mut p.server_t).unwrap();
@@ -1825,7 +2257,7 @@ fn cancelled_fetch_ends_its_answer(#[values(MOQ_VERSION_DRAFT_16, moq_wire::MOQ_
     p.advance();
     let Some(IncomingRequest::Fetch(request)) = next_request(&mut p.server) else { panic!("expected a FETCH") };
     let request_id = request.request_id();
-    let response = p.server.accept_request(request, crate::FetchOk { end_of_track: false, end_location: Location { group: 1, object: 0 } }, &mut p.server_t).unwrap();
+    let response = p.server.accept_request(request, crate::FetchOk { end_of_track: false, end_location: Location { group: 1, object: 0 }, group_order: GroupOrder::Ascending }, &mut p.server_t).unwrap();
     p.advance();
     p.client.cancel_fetch(fetch, &mut p.client_t);
     p.advance();
@@ -1834,14 +2266,50 @@ fn cancelled_fetch_ends_its_answer(#[values(MOQ_VERSION_DRAFT_16, moq_wire::MOQ_
     assert!(matches!(p.server.send_fetch_entry(&response, &fetch_object(0, 0, b"x"), &mut p.server_t), Err(Error::TrackEnded)));
 }
 
-/// Before draft 15 a FETCH is refused, its fetch stream isn't implemented.
-#[test]
-fn fetch_before_draft_15_is_refused() {
-    use moq_wire::control_message::{FetchKind, FetchMessage, FetchRange};
-    let mut p = init_mock_pipe(Config { version_negotiation: VersionNegotiation::only(moq_wire::MOQ_VERSION_DRAFT_14), ..Config::default() });
-    let kind = FetchKind::Standalone { namespace_trackname: "n1--t1".parse().unwrap(), range: FetchRange { start: Location { group: 0, object: 0 }, end: Location { group: 2, object: 0 } } };
-    assert!(matches!(p.client.fetch(kind.clone(), FetchOptions::default(), &mut p.client_t), Err(Error::Unimplemented)));
-    p.client.send_control_message(&mut p.client_t, &ControlMessageEnum::Fetch(FetchMessage::new(RequestId(0), kind)));
+/// SUBSCRIBE_NAMESPACE of drafts 7 to 15 is answered by a PUBLISH_NAMESPACE per namespace, one per namespace
+/// also when the application announces it too (draft-ietf-moq-transport-15 §9.23, §9.24).
+#[rstest::rstest]
+fn control_stream_subscribe_namespace_is_answered_by_publish_namespace(#[values(7, 11, 14, 15)] draft: u8) {
+    use moq_wire::control_message::{ControlStreamSubscribeNamespaceMessage, UnsubscribeNamespaceMessage};
+    use moq_wire::NamespaceTuple;
+    let version = Version::from_draft(draft).unwrap();
+    let mut p = init_mock_pipe(Config { version_negotiation: VersionNegotiation::only(version), ..Config::default() });
+    let prefix = NamespaceTuple::new(vec![b"n1".to_vec()]).unwrap();
+    let suffix = |field: &[u8]| NamespaceTuple::new(vec![field.to_vec()]).unwrap();
+    let request_id = (draft >= 11).then_some(RequestId(0));
+    p.client.send_control_message(&mut p.client_t, &ControlMessageEnum::ControlStreamSubscribeNamespace(ControlStreamSubscribeNamespaceMessage { request_id, prefix: prefix.clone(), authorization_tokens: Vec::new() }));
     p.advance();
-    assert!(!p.server.closed && next_request(&mut p.server).is_none());
+    let Some(IncomingRequest::SubscribeNamespace(request)) = next_request(&mut p.server) else { panic!("expected a SUBSCRIBE_NAMESPACE, draft {draft}") };
+    let subscription_id = request.request_id();
+    let subscription = p.server.accept_request(request, (), &mut p.server_t).unwrap();
+
+    p.server.send_namespace(&subscription, suffix(b"a"), &mut p.server_t).unwrap();
+    p.server.send_namespace(&subscription, suffix(b"a"), &mut p.server_t).unwrap();
+    p.advance();
+    let Some(IncomingRequest::PublishNamespace(announced)) = next_request(&mut p.client) else { panic!("expected a PUBLISH_NAMESPACE, draft {draft}") };
+    assert_eq!(announced.message().track_namespace(), &prefix.join(&suffix(b"a")).unwrap());
+    assert!(next_request(&mut p.client).is_none(), "one PUBLISH_NAMESPACE per namespace, draft {draft}");
+    p.client.accept_request(announced, (), &mut p.client_t).unwrap();
+    p.advance();
+    assert!(find_event(&mut p.server, |e| matches!(e, Event::PublishNamespaceOk { .. }).then_some(())).is_none(), "not the application's, draft {draft}");
+
+    p.server.send_namespace_done(&subscription, suffix(b"a"), &mut p.server_t).unwrap();
+    p.advance();
+    assert!(find_event(&mut p.client, |e| matches!(e, Event::NamespaceWithdrawn { .. }).then_some(())).is_some(), "draft {draft}");
+
+    // the application's own announcement takes over the subscription's
+    p.server.send_namespace(&subscription, suffix(b"b"), &mut p.server_t).unwrap();
+    p.advance();
+    assert!(matches!(next_request(&mut p.client), Some(IncomingRequest::PublishNamespace(_))), "draft {draft}");
+    let _announcement = p.server.publish_namespace(prefix.join(&suffix(b"b")).unwrap(), &mut p.server_t).unwrap();
+    p.advance();
+    assert!(next_request(&mut p.client).is_none(), "announced once, draft {draft}");
+
+    let unsubscribe = UnsubscribeNamespaceMessage { request_id: request_id.filter(|_| draft == 15), prefix: Some(prefix).filter(|_| draft <= 14) };
+    p.client.send_control_message(&mut p.client_t, &ControlMessageEnum::UnsubscribeNamespace(unsubscribe));
+    p.advance();
+    let ended = find_event(&mut p.server, |e| match e { Event::PrefixSubscriptionEnded { request_id } => Some(request_id), _ => None });
+    assert_eq!(ended, Some(subscription_id), "draft {draft}");
+    assert!(!p.server.closed && !p.client.closed, "draft {draft}");
 }
+

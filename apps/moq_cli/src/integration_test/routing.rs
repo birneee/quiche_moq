@@ -131,7 +131,7 @@ fn unknown_namespace_forwarded_upstream() {
 
     write_and_close(pub_w, TEST_LINES);
 
-    std::thread::sleep(Duration::from_millis(600));
+    let output = wait_for_file_len(&out_path, TEST_LINES.len(), Duration::from_secs(5));
 
     drop(sub_stop);
     sub_thread.join().unwrap();
@@ -140,8 +140,6 @@ fn unknown_namespace_forwarded_upstream() {
     drop(origin_stop);
     origin_thread.join().unwrap();
     unsafe { libc::close(pub_r) };
-
-    let output = std::fs::read(&out_path).unwrap();
     assert_eq!(output, TEST_LINES);
 }
 

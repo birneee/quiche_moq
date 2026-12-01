@@ -1,5 +1,5 @@
 use crate::prelude::*;
-use moq_wire::{MOQ_VERSION_DRAFT_15, SUPPORTED_MOQ_VERSIONS, Version};
+use moq_wire::{AuthorizationToken, MOQ_VERSION_DRAFT_15, SUPPORTED_MOQ_VERSIONS, Version};
 
 /// How a session determines its MoQT version. draft 15 moved version
 /// negotiation out of SETUP and into ALPN / WT-Available-Protocols
@@ -86,6 +86,16 @@ pub struct Config {
     pub max_filter_ranges: u64,
     /// AUTHORITY and PATH of the URI a client connects to on native QUIC (draft-ietf-moq-transport-18 §3.1.4).
     pub native_quic_uri: Option<(Vec<u8>, Vec<u8>)>,
+    /// AUTHORIZATION TOKEN options of our SETUP, draft 12 on (draft-ietf-moq-transport-19 §10.3.1.4): what authorizes
+    /// the session. A REGISTER is used as USE_VALUE by a peer without room for it, we don't use its alias.
+    pub authorization_tokens: Vec<AuthorizationToken>,
+}
+
+impl Config {
+    /// A session of the version negotiated below this layer, by ALPN or WebTransport protocol (draft 15 on).
+    pub fn pinned(version: Version) -> Self {
+        Self { version_negotiation: VersionNegotiation::Pinned(version), ..Self::default() }
+    }
 }
 
 impl Default for Config {
@@ -104,6 +114,7 @@ impl Default for Config {
             padding_stream_max_bytes_per_sec: None,
             max_filter_ranges: 16,
             native_quic_uri: None,
+            authorization_tokens: Vec::new(),
         }
     }
 }

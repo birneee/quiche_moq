@@ -22,7 +22,7 @@ fn fmp4_roundtrip_valid_output() {
     let sub_args = Args {
         connect: vec![format!("https://127.0.0.1:{port}").parse().unwrap()],
         subscribe: vec![sub_arg(&track)],
-        out: vec![OutArg { track: track.clone(), file: Some(out_path.clone()), output_kind: crate::file_output::OutputKind::fmp4() }],
+        out: vec![OutArg { track: track.clone(), file: Some(out_path.clone()), output_kind: crate::file_output::OutputKind::fmp4(), max_jitter: None }],
         ..Default::default()
     };
 
@@ -70,7 +70,7 @@ fn fmp4_roundtrip_valid_output() {
 }
 
 /// Exercises per-subscriber forwarding state being genuinely independent
-/// (`CacheToMoq` in `moq_cli::cache_to_moq`, one per alias) —
+/// (`moq_session::Serving`, one per alias) —
 /// both subscribers must see the identical object sequence off the same
 /// `LocalTrack` cache.
 #[test]
@@ -620,7 +620,7 @@ fn relay_multipath_subscribe_accepted_via_second_candidate_after_first_rejects()
 /// can't have finished sending the (deliberately oversized) first object to
 /// the relay before that eviction happens. The relay's subscription sees the
 /// reset mid-payload and cancels its own cache entry for that object
-/// (`ObjectMeta::cancel`). Before the fix, `cache_to_moq::forward` treated
+/// (`ObjectMeta::cancel`). Before the fix, `Serving::forward` treated
 /// the incomplete object as a normal one ready to send and called
 /// `MoqHandle::send_obj_hdr`, which asserts `size > 0` — panicking the whole
 /// relay process (this is what crashed `air` in the real multipath testbed:
@@ -640,7 +640,7 @@ fn relay_does_not_panic_forwarding_canceled_object() {
         listen: Some(origin_port.into()),
         publish: vec![pub_passive_arg(&track), announce_ns(&track)],
         r#in: vec![in_arg(pub_r, &track, b'\n')],
-        cache_depth: 1,
+        cache: crate::args::CacheArgs { depth: 1, ..Default::default() },
         ..Default::default()
     };
     let relay_args = Args {
@@ -708,7 +708,7 @@ fn late_subscriber_next_group_start_gets_codec_config() {
     let sub_args = Args {
         connect: vec![format!("https://127.0.0.1:{port}").parse().unwrap()],
         subscribe: vec![SubArg { options: quiche_moq::SubscribeOptions { filter: LocationFilter::NextGroupStart, ..SubArg::default_options() }, ..sub_arg(&track) }],
-        out: vec![OutArg { track: track.clone(), file: Some(out_path.clone()), output_kind: crate::file_output::OutputKind::fmp4() }],
+        out: vec![OutArg { track: track.clone(), file: Some(out_path.clone()), output_kind: crate::file_output::OutputKind::fmp4(), max_jitter: None }],
         ..Default::default()
     };
     let write_frames = |range: std::ops::Range<usize>| {

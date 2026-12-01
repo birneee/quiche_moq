@@ -11,6 +11,19 @@ use log::debug;
 use url::Url;
 use quiche_h3_utils::ALPN_HTTP_3;
 
+/// The ALPN of native QUIC in drafts 7 to 14, SETUP negotiates the version (draft-ietf-moq-transport-14 §3.1).
+const ALPN_MOQ_00: &str = "moq-00";
+
+/// The ALPN native QUIC offers for `moq_config`: the pinned draft's from draft 15 (draft-ietf-moq-transport-18
+/// §3.1.4), else `moq-00`.
+fn native_alpn(moq_config: &moq::Config) -> String {
+    match &moq_config.version_negotiation {
+        moq::VersionNegotiation::Pinned(version) => version.alpn_protocol(),
+        moq::VersionNegotiation::InBand { .. } => None,
+    }
+    .unwrap_or_else(|| ALPN_MOQ_00.to_string())
+}
+
 /// Make it easy to write an MoQ WebTransport clients and servers
 pub struct MoqWebTransportHelper {
     pub state: State,
@@ -88,27 +101,23 @@ impl MoqWebTransportHelper {
         }
     }
 
-    /// Offers the ALPNs on `quic_config`: HTTP/3 for WebTransport, and for native QUIC the MOQT draft
-    /// `moq_config` pins, if it names itself by ALPN (draft-ietf-moq-transport-18 §3.1.4).
-    // TODO native QUIC of drafts 7 to 14, negotiated in band behind ALPN "moq-00", implement when needed
+    /// Offers the ALPNs on `quic_config`: HTTP/3 for WebTransport, and for native QUIC see `native_alpn`.
     pub fn set_application_protos(quic_config: &mut quiche::Config, moq_config: &moq::Config, webtransport: bool, native_quic: bool) -> Result<(), &'static str> {
-        let native = match &moq_config.version_negotiation {
-            moq::VersionNegotiation::Pinned(version) => version.alpn_protocol(),
-            moq::VersionNegotiation::InBand { .. } => None,
-        };
-        if native_quic && native.is_none() { return Err("native QUIC needs a pinned draft 15 or later") }
         let webtransport = webtransport.then_some(ALPN_HTTP_3);
-        let native = native.filter(|_| native_quic);
+        let native = native_quic.then(|| native_alpn(moq_config));
         let protos: Vec<&[u8]> = webtransport.into_iter().chain(native.as_deref().map(str::as_bytes)).collect();
         quic_config.set_application_protos(&protos).map_err(|_| "invalid ALPN")
     }
 
-    /// The session on the QUIC connection itself, its draft named by the ALPN `protocol`, `None`
-    /// while no stream can be opened yet.
+    /// The session on the QUIC connection itself, its draft named by the ALPN `protocol` or by SETUP behind
+    /// `moq-00`, `None` while no stream can be opened yet.
     fn start_native(&self, protocol: &str, quic: &mut quiche::Connection) -> Option<State> {
-        let version = moq::wire::Version::from_alpn_protocol(protocol).expect("offered by `set_application_protos`");
-        let mut config = moq::Config { version_negotiation: moq::VersionNegotiation::Pinned(version), ..self.moq_config.clone() };
-        let mut streams = moq::RawStreams::new(quic.is_server());
+        let version_negotiation = match moq::wire::Version::from_alpn_protocol(protocol) {
+            Some(version) => moq::VersionNegotiation::Pinned(version),
+            None => self.moq_config.version_negotiation.clone(),
+        };
+        let mut config = moq::Config { version_negotiation, ..self.moq_config.clone() };
+        let mut streams = moq_core::StreamIds::new(quic.is_server());
         let session = match &self.perspective {
             Perspective::Client { url } => {
                 let path = match url.query() {
@@ -140,7 +149,7 @@ impl MoqWebTransportHelper {
                         break 'conn; // the ALPN tells native QUIC from h3
                     }
                     if let Ok(protocol) = std::str::from_utf8(quic_conn.application_proto()).map(str::to_owned)
-                        && protocol.starts_with("moqt-")
+                        && (protocol.starts_with("moqt-") || protocol == ALPN_MOQ_00)
                     {
                         let Some(native) = self.start_native(&protocol, quic_conn) else { break 'conn };
                         self.state = native;
@@ -331,7 +340,7 @@ pub enum State {
     /// On the QUIC connection itself (draft-ietf-moq-transport-18 §3.1.4), ready once initialized.
     Native {
         session: moq_core::MoqTransportSession,
-        streams: moq::RawStreams,
+        streams: moq_core::StreamIds,
     },
 }
 

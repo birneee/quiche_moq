@@ -17,13 +17,13 @@ publish/subscribe roles:
 |------|------|
 | `--pub <NS[--TRACK][#PARAMS]\|NS--*\|*>` | Publish a track (or wait to be asked with `#passive`), or announce a namespace. Wildcards always imply `#passive` |
 | `--in <NS--TRACK[#file=FILE]>` | Feed a track from a file, default stdin |
-| `--out <NS--TRACK[#file=FILE]>` | Write a track to a file, default stdout |
+| `--out <NS--TRACK[#file=FILE&max_jitter=MS]>` | Write a track to a file, default stdout; `max_jitter` waits that long for an earlier object still arriving |
 | `--sub <NS--TRACK[#PARAMS]\|NS--*\|*>` | Subscribe to a track (or wait to be asked with `#passive`). Wildcards always imply `#passive` |
 | `--relay-namespace <NS--*\|*>` | Re-announce namespaces to all peers (discovery hub) |
 
 An `https://` target runs the session on WebTransport, a `moqt://` target on
-native QUIC (draft 15+); a listener marked `#native` accepts both.
-`--pub NS--TRACK#datagram` sends the track's objects in datagrams (draft 14+).
+native QUIC (ALPN `moq-00` until draft 14); a listener marked `#native` accepts both.
+`--pub NS--TRACK#datagram` sends the track's objects in datagrams.
 
 A `--connect` target or `--listen` listener can be marked `#upstream`
 (any number of connections may be); subscriptions for namespaces this node
@@ -34,6 +34,15 @@ via a connection that has announced its track's namespace, or is marked
 earliest known); add `#multi` to subscribe via every known one at once,
 merging their data into one track buffer (multipath). This, together with
 wildcard `*`/`NS--*` patterns, is what makes a node act as a relay.
+
+A SUBSCRIBE a relay forwards goes to one connection that announced the
+track's namespace or a prefix of it, the earliest known, and to one
+`#upstream` if nobody announced it. With `#multi` on the wildcard, e.g.
+`--sub "*#multi"`, it goes to every such connection, also to one that
+announces the namespace later, and all of them forward: what
+draft-ietf-moq-transport-19 §9.3 asks of a relay, at the cost of receiving
+the track once per publisher. Their objects are merged into the one track
+buffer, so the publishers of a track must send the same objects.
 
 `#race` keeps one connection forwarding and every other known one as an
 idle (Forward=0) standby; a `race-probe` signal (`--sigusr1 race-probe`)
@@ -59,3 +68,11 @@ $ moq --listen 8080 --pub chat--messages --in chat--messages
 $ moq --connect https://127.0.0.1:8080#upstream --sub chat--messages --out chat--messages
 ```
 
+
+The same as a program, [`examples/`](examples) runs a `moq` node from Rust: `video_server` publishes ffmpeg's
+live test pattern as an fMP4 track, `video_client` writes it to stdout.
+
+```shell
+$ cargo run -p moq-cli --example video_server
+$ cargo run -p moq-cli --example video_client | ffplay -
+```

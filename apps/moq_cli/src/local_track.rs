@@ -1,4 +1,7 @@
 use std::collections::HashMap;
+use crate::args::CacheArgs;
+use quiche_moq::wire::property::{DEFAULT_PUBLISHER_GROUP_ORDER, MAX_CACHE_DURATION};
+use quiche_moq::wire::GroupOrder;
 use quiche_moq::SubscribeOptions;
 use std::fs::File;
 use std::io::Read;
@@ -6,17 +9,18 @@ use std::time::Instant;
 
 use log::{error, warn};
 use moq_loc::{AudioConfig, LocProperties, LocProperty, Timescale, Timestamp, VideoConfig};
-use moq_object_cache::{CachedObjectRef, NewObject, ObjectCache, ObjectState, PackedObjectCache};
+use moq_object_cache::{CachedObjectRef, ObjectCache, ObjectState};
 use quiche_mio_runner::quiche_endpoint::ClientId;
 use quiche_moq::Request;
 use quiche_moq::request::Subscribe;
 use quiche_moq::wire::control_message::subscribe::LocationFilter;
-use quiche_moq::wire::{PublishDoneStatus, DEFAULT_PUBLISHER_PRIORITY, KeyValuePair, KeyValuePairs, VarintKey, Location, NamespaceTrackname, RequestId, TrackAlias};
+use quiche_moq::wire::{PublishDoneStatus, KeyValuePair, KeyValuePairs, VarintKey, Location, NamespaceTrackname, RequestId, TrackAlias};
 
 use crate::file_output::FileOutputState;
 use crate::fmp4::is_fmp4;
 use crate::fmp4_demux::FMp4Demuxer;
-use crate::cache_to_moq::{self, CacheToMoq};
+pub(crate) use moq_session::FilterRange;
+use moq_session::{FetchIntake, Intake, Produced, Producer, Serving};
 
 /// Codec config bytes are `[FourCC(4)][stsd sample-entry body]` (see
 /// `moq_loc::VideoConfig`/`AudioConfig`); this is every video FourCC we
@@ -38,7 +42,7 @@ fn unix_now_us() -> u64 {
 pub(crate) const PUBLISH_TIME_HEADER_ID: VarintKey = VarintKey::new(0xA000);
 
 pub(crate) struct LocalTrack {
-    pub(crate) cache: PackedObjectCache,
+    pub(crate) cache: ObjectCache,
     /// MoQ subscriptions feeding this cache — empty for a purely local
     /// track (`--pub`). Non-empty alongside non-empty `aliases` = relay.
     pub(crate) subscriptions: Vec<TrackSubscription>,
@@ -46,9 +50,13 @@ pub(crate) struct LocalTrack {
     /// Downstream SUBSCRIBEs waiting on `subscriptions` to resolve before
     /// they can be answered — see `PendingSubscribe`.
     pub(crate) pending_subscribes: Vec<PendingSubscribe>,
-    /// MAX_CACHE_DURATION (draft-18 §12.3) for SUBSCRIBE_OK — from `--pub`'s
-    /// `max_cache_duration=`, or learned from an upstream SUBSCRIBE_OK if relayed.
-    pub(crate) max_cache_duration: Option<u64>,
+    /// The Track Properties, sent to subscribers and applied to what they are sent: of a relayed track the
+    /// ones its publisher sent last, passed on as they are (draft-ietf-moq-transport-19 §2.5), else
+    /// MAX_CACHE_DURATION from `--pub`'s `max_cache_duration=`.
+    pub(crate) track_properties: KeyValuePairs,
+    /// The Largest Location the publishers of a relayed track told in SUBSCRIBE_OK: published, though the
+    /// cache may hold nothing of it.
+    pub(crate) upstream_largest: Option<Location>,
     pub(crate) file_outputs: Vec<FileOutputState>,
     pub(crate) timescale: u32,
     pub(crate) codec_config: Option<Vec<u8>>,
@@ -56,8 +64,8 @@ pub(crate) struct LocalTrack {
     /// decides whether `push_sample` writes it as `AudioConfig` or
     /// `VideoConfig`. Meaningless while `codec_config` is `None`.
     pub(crate) is_audio: bool,
-    pub(crate) group_id: u64,
-    pub(crate) object_id: u64,
+    /// Numbers the objects of a `--pub` track, one Subgroup per Group.
+    pub(crate) producer: Producer,
     pub(crate) group_start_time_us: u64,
     pub(crate) group_interval_us: u64,
     /// Present exactly when this track has a `#race` `--sub` template —
@@ -104,15 +112,11 @@ impl CacheFill {
 pub(crate) struct UpstreamFill {
     pub(crate) source: ClientId,
     pub(crate) upstream: quiche_moq::Fetching,
-    /// Where the fetched range ends, exclusive: its Groups before this one are complete.
-    pub(crate) until: Location,
     pub(crate) accepted: bool,
     /// When it is given up, its FETCH cancelled (draft-ietf-moq-transport-19 §5.2).
     pub(crate) deadline: Instant,
-    /// The object whose payload is read: its length, and how much of it was read.
-    pub(crate) reading: Option<(Location, usize, usize)>,
-    /// The last Object fetched of each Subgroup, `(group, subgroup)`.
-    pub(crate) last_of_subgroup: HashMap<(u64, u64), Location>,
+    /// Reads its objects into the cache.
+    pub(crate) intake: FetchIntake,
 }
 
 #[derive(Default)]
@@ -139,19 +143,41 @@ impl TrackStats {
 }
 
 impl LocalTrack {
-    pub(crate) fn new(cache_depth: usize, cache_max_obj: usize, cache_avg_obj: usize, max_cache_duration: Option<u64>) -> Self {
+    /// The Group Order of a subscription that asked for `requested`: else the publisher's, Ascending by default
+    /// (draft-ietf-moq-transport-19 §7.1, §12.5).
+    pub(crate) fn group_order(&self, requested: Option<GroupOrder>) -> GroupOrder {
+        let publishers = || GroupOrder::try_from(self.track_properties.get_varint(DEFAULT_PUBLISHER_GROUP_ORDER)?).ok();
+        requested.or_else(publishers).unwrap_or(GroupOrder::Ascending)
+    }
+
+    fn cache(args: CacheArgs) -> ObjectCache {
+        let mut cache = ObjectCache::new(args.depth, args.max_obj, args.avg_obj);
+        if args.reserve > 0 && cache.reserve(args.reserve).is_err() {
+            warn!("no memory to reserve {} bytes for a track's cache, allocated as needed", args.reserve);
+        }
+        cache
+    }
+
+    /// Objects received before it are past the MAX_CACHE_DURATION: not to be served any more
+    /// (draft-ietf-moq-transport-19 §12.3).
+    pub(crate) fn expired_before(&self) -> Option<moq_core::Timestamp> {
+        let max_cache_duration = self.track_properties.get_varint(MAX_CACHE_DURATION)?;
+        Some(moq_core::Timestamp::now() - std::time::Duration::from_millis(max_cache_duration))
+    }
+
+    pub(crate) fn new(cache: CacheArgs, max_cache_duration: Option<u64>) -> Self {
         Self {
-            cache: PackedObjectCache::new(cache_depth, cache_max_obj, cache_avg_obj),
+            cache: Self::cache(cache),
             subscriptions: Vec::new(),
             aliases: Vec::new(),
             pending_subscribes: Vec::new(),
-            max_cache_duration,
+            track_properties: max_cache_duration.map(|ms| KeyValuePair::Varint(MAX_CACHE_DURATION, ms)).into_iter().collect(),
+            upstream_largest: None,
             file_outputs: Vec::new(),
             timescale: 1_000_000,
             codec_config: None,
             is_audio: false,
-            group_id: 0,
-            object_id: 0,
+            producer: Producer::new(),
             group_start_time_us: 0,
             group_interval_us: 0,
             race: None,
@@ -168,15 +194,11 @@ impl LocalTrack {
         } else {
             is_sync
         };
-        let latest = self.cache.latest().map(|o| o.location());
-        let is_first_object_ever = latest.is_none();
-        if new_group && let Some(last_of_group) = latest {
-            self.mark_end_of_group(last_of_group);
-            self.group_id += 1;
-            self.object_id = 0;
-            if self.group_interval_us > 0 {
-                self.group_start_time_us =
-                    (decode_time_us / self.group_interval_us) * self.group_interval_us;
+        let is_first_object_ever = self.cache.is_empty();
+        if new_group && !is_first_object_ever {
+            self.producer.end_group(&mut self.cache);
+            if let Some(groups) = decode_time_us.checked_div(self.group_interval_us) {
+                self.group_start_time_us = groups * self.group_interval_us;
             }
         }
 
@@ -185,7 +207,7 @@ impl LocalTrack {
         if is_first_object_ever {
             props.push(LocProperty::Timescale(Timescale(1_000_000)));
         }
-        if self.object_id == 0
+        if self.producer.next().object == 0
             && let Some(ref cfg) = self.codec_config {
                 props.push(if self.is_audio {
                     LocProperty::AudioConfig(AudioConfig(cfg.clone()))
@@ -199,16 +221,31 @@ impl LocalTrack {
             properties.insert(KeyValuePair::Varint(PUBLISH_TIME_HEADER_ID, unix_now_us()));
         }
 
-        let loc = Location { group: self.group_id, object: self.object_id };
-        if !self.push_object(loc, false, properties, payload) {
-            warn!("cache full, dropping object at {:?}", loc);
-            return;
+        if !self.push_object(properties, payload) {
+            warn!("cache full, dropping object at {:?}", self.producer.next());
         }
-        self.object_id += 1;
+    }
+
+    /// The subscriber `request_id` on `cid` updated its Forward State or filter, `false` if it isn't one of the track.
+    /// A new filter, e.g. an earlier start, is as a new subscription: what the upstream subscription doesn't deliver is
+    /// fetched (draft-ietf-moq-transport-19 §10.9.1). Forward 1 alone joins anew (§5.1), it owes nothing before.
+    pub(crate) fn update_alias(&mut self, cid: ClientId, request_id: RequestId, forward: Option<bool>, filter: Option<LocationFilter>) -> bool {
+        let largest = self.largest();
+        let Some(als) = self.aliases.iter_mut().find(|a| a.conn_id == cid && a.request_id == request_id) else { return false };
+        als.update(&self.cache, largest, forward, filter);
+        if let Some(start) = als.state.range().start.filter(|_| filter.is_some() && als.forward && self.relayed) {
+            self.fill.want(start);
+        }
+        true
+    }
+
+    /// Writes what each `--out` of the track can, the first object expected where its subscriptions start.
+    pub(crate) fn drain_outputs(&mut self) {
+        let start = self.subscriptions.iter().filter_map(|s| s.start).min();
+        for out in &mut self.file_outputs { out.drain(&self.cache, start); }
     }
 
     pub(crate) fn push_line(&mut self, payload: &[u8], embed_timestamp: bool) {
-        let loc = Location { group: self.group_id, object: 0 };
         let properties = if embed_timestamp {
             let mut props = LocProperties::new();
             props.push(LocProperty::Timestamp(Timestamp(unix_now_us())));
@@ -217,46 +254,18 @@ impl LocalTrack {
             Default::default()
         };
         // Every line is its own single-object Group/Subgroup.
-        if !self.push_object(loc, true, properties, payload) {
-            warn!("cache full, dropping line object at {:?}", loc);
+        if !self.push_object(properties, payload) {
+            warn!("cache full, dropping line object at {:?}", self.producer.next());
             return;
         }
-        self.group_id += 1;
+        self.producer.end_group(&mut self.cache);
     }
 
-    /// Begins a new cached object at `loc` and writes `payload` into it,
-    /// flagging any alias whose in-flight subgroup pointed at whatever got
-    /// evicted to make room. `false` means the cache was full and nothing
-    /// was written — the caller logs its own context-specific warning.
-    fn push_object(&mut self, loc: Location, end_of_subgroup: bool, properties: KeyValuePairs, payload: &[u8]) -> bool {
-        // Locally published tracks always use a single Subgroup per Group.
-        let object = NewObject { publisher_priority: DEFAULT_PUBLISHER_PRIORITY, end_of_subgroup, properties, ..NewObject::new(loc, payload.len()) };
-        let evicted = match self.cache.begin(object) {
-            Ok(evicted) => evicted,
-            Err(_) => return false,
-        };
-        self.mark_evicted(&evicted);
-        if end_of_subgroup {
-            self.cache.mark_end_of_group(loc);
-        }
-        if self.datagram && let Some(mut object) = self.cache.find_mut(loc) {
-            object.set_datagram();
-        }
-        if let Some(mut obj) = self.cache.latest_mut() {
-            let buf = obj.unfilled();
-            let n = payload.len().min(buf.len());
-            buf[..n].copy_from_slice(&payload[..n]);
-            obj.advance_write_pos(n);
-        }
-        true
-    }
-
-    /// If `begin()` just evicted objects, flag any alias with an in-flight
-    /// subgroup still keyed to one of them — its bytes may already be
-    /// sitting unsent in the transport layer regardless of whether the app
-    /// considers the object fully handed off (`remaining == 0`).
-    fn mark_evicted(&mut self, evicted: &[Location]) {
-        cache_to_moq::mark_evicted(self.aliases.iter_mut().map(|a| &mut a.state), evicted);
+    /// The next object of the current Group, in its one Subgroup. `false` means the cache can't take it and
+    /// nothing was written: the caller logs its own context-specific warning.
+    fn push_object(&mut self, properties: KeyValuePairs, payload: &[u8]) -> bool {
+        let produced = Produced { properties, datagram: self.datagram, ..Produced::at(moq_core::Timestamp::now()) };
+        self.producer.push(&mut self.cache, payload, produced).is_ok()
     }
 
     /// Marks the last-pushed object as ending its Subgroup — call once the
@@ -264,15 +273,7 @@ impl LocalTrack {
     /// detection only fires retroactively on the *next* sample and so can
     /// never mark the track's final group on its own.
     pub(crate) fn close(&mut self) {
-        if let Some(loc) = self.cache.latest().map(|o| o.location()) {
-            self.mark_end_of_group(loc);
-        }
-    }
-
-    /// One Subgroup per Group: its last Object ends both.
-    fn mark_end_of_group(&mut self, loc: Location) {
-        self.cache.mark_end_of_subgroup(loc);
-        self.cache.mark_end_of_group(loc);
+        self.producer.end_group(&mut self.cache);
     }
 
     /// A relayed track nobody downstream wants anymore.
@@ -323,33 +324,6 @@ impl LocalTrack {
     }
 }
 
-/// Locations passing a SUBSCRIPTION_FILTER (draft-16 §9.2.2.5).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct FilterRange {
-    /// Start Location, inclusive. `None` without content (the draft defines
-    /// it as `{0, 0}` then, equivalent to no start).
-    pub(crate) start: Option<Location>,
-    /// `AbsoluteRange`'s End Group, inclusive.
-    pub(crate) end_group: Option<u64>,
-}
-
-impl FilterRange {
-    /// Resolves `filter` relative to `largest`, the Largest Object reported
-    /// to the subscriber (§5.1.2).
-    pub(crate) fn resolve(filter: LocationFilter, largest: Option<Location>) -> Self {
-        let start = match filter {
-            LocationFilter::NextGroupStart => largest.map(|l| Location { group: l.group + 1, object: 0 }),
-            LocationFilter::LargestObject => largest.map(Location::next),
-            LocationFilter::AbsoluteStart { start } | LocationFilter::AbsoluteRange { start, .. } => Some(start),
-        };
-        Self { start, end_group: filter.end_group() }
-    }
-
-    pub(crate) fn contains(&self, loc: Location) -> bool {
-        self.start.is_none_or(|start| loc >= start) && self.end_group.is_none_or(|end| loc.group <= end)
-    }
-}
-
 pub(crate) struct LocalAliasState {
     pub(crate) conn_id: ClientId,
     pub(crate) alias: TrackAlias,
@@ -370,19 +344,19 @@ pub(crate) struct LocalAliasState {
     /// The Largest Location reported when it started forwarding, a Joining FETCH ends there
     /// (draft-ietf-moq-transport-18 §10.12.2.1).
     pub(crate) joining_location: Option<Location>,
-    /// Subgroup-forwarding state — see `cache_to_moq::CacheToMoq`.
-    pub(crate) state: CacheToMoq,
+    /// What of the cache it was sent, see `moq_session::Serving`.
+    pub(crate) state: Serving,
 }
 
 impl LocalAliasState {
     /// A new Forward State and filter from the subscriber, a relative filter against `largest`.
-    pub(crate) fn update(&mut self, largest: Option<Location>, forward: Option<bool>, filter: Option<LocationFilter>) {
-        if let Some(filter) = filter { self.state.refilter(FilterRange::resolve(filter, largest)); }
+    pub(crate) fn update(&mut self, cache: &ObjectCache, largest: Option<Location>, forward: Option<bool>, filter: Option<LocationFilter>) {
+        if let Some(filter) = filter { self.state.refilter(FilterRange::resolve(filter, largest), cache); }
         if let Some(forward) = forward {
             // draft-19 §11.4.3: stopping mid-Subgroup for anything but the
             // subscription's own end resets the stream, a FIN would claim
             // every object was delivered. Done by the next `forward_local_alias`.
-            self.state.cancel_unfinished |= !forward && self.forward;
+            if !forward && self.forward { self.state.cancel_unfinished(); }
             // draft-ietf-moq-transport-18 §5.1: the Largest Location of an update to Forward 1 joins anew
             if forward && !self.forward { self.joining_location = largest; }
             self.forward = forward;
@@ -400,9 +374,8 @@ pub(crate) struct TrackSubscription {
     /// wait for the peer's PUBLISH instead.
     pub(crate) passive: bool,
     pub(crate) options: SubscribeOptions,
-    /// Objects with header read and payload pending, as `(location, payload_len)`.
-    /// - several at once: subgroup streams are independent
-    pub(crate) in_progress: Vec<(Location, usize)>,
+    /// Reads its objects into the cache.
+    pub(crate) intake: Intake,
     /// Whether this is the current leader of a `#race` template — see
     /// `RaceState`. `crate::race::resolve_race` moves it to the winner.
     pub(crate) race: bool,
@@ -423,7 +396,7 @@ impl TrackSubscription {
             track_alias: None,
             passive,
             options,
-            in_progress: Vec::new(),
+            intake: Intake::new(),
             race: false,
             relayed: false,
             forward_update: None,
@@ -515,12 +488,11 @@ impl RaceState {
 /// Cancels the partially received `loc` a subscription stopped filling,
 /// unless another one still fills it (`#multi`, `#race`) or it's no longer
 /// in progress. The forwarder then resets downstream streams sending it.
-pub(crate) fn cancel_abandoned(cache: &mut PackedObjectCache, subscriptions: &[TrackSubscription], stats: &mut TrackStats, loc: Location) {
-    if subscriptions.iter().any(|s| s.in_progress.iter().any(|&(l, _)| l == loc)) { return; }
-    let Some(mut obj) = cache.find_mut(loc) else { return };
-    if obj.state() != ObjectState::Progressing { return; }
-    obj.cancel();
-    stats.canceled += 1;
+pub(crate) fn cancel_abandoned(cache: &mut ObjectCache, subscriptions: &[TrackSubscription], stats: &mut TrackStats, loc: Location) {
+    if subscriptions.iter().any(|s| s.intake.is_filling(loc)) { return; }
+    if moq_session::cancel_abandoned(cache, loc) {
+        stats.canceled += 1;
+    }
 }
 
 /// A downstream SUBSCRIBE for a relayed track, answered once an upstream
@@ -644,9 +616,27 @@ mod tests {
         track.cache.objects_after(None).map(|obj| obj.location().group).collect()
     }
 
+    /// A relayed track fills what a subscriber's earlier start asks for, not what Forward 1 alone does.
+    #[test]
+    fn an_earlier_start_is_filled_forward_alone_is_not() {
+        let mut track = LocalTrack::new(CacheArgs { depth: 16, max_obj: 64, avg_obj: 16, reserve: 0 }, None);
+        track.relayed = true;
+        let (cid, request_id) = (ClientId::default(), RequestId(0));
+        track.aliases.push(LocalAliasState {
+            conn_id: cid, alias: TrackAlias(0), request_id, priority: 0, publish_done: None, forward: false, joining_location: None,
+            state: Serving::filtered(FilterRange::resolve(LocationFilter::AbsoluteStart { start: Location { group: 5, object: 0 } }, None)),
+        });
+        assert!(track.update_alias(cid, request_id, Some(true), None));
+        assert_eq!(track.fill.wanted_from, None);
+        let earlier = LocationFilter::AbsoluteStart { start: Location { group: 2, object: 0 } };
+        assert!(track.update_alias(cid, request_id, None, Some(earlier)));
+        assert_eq!(track.fill.wanted_from, Some(Location { group: 2, object: 0 }));
+        assert!(!track.update_alias(cid, RequestId(2), Some(true), None), "not a subscriber of the track");
+    }
+
     #[test]
     fn only_first_object_has_timescale() {
-        let mut track = LocalTrack::new(16, 64, 16, None);
+        let mut track = LocalTrack::new(CacheArgs { depth: 16, max_obj: 64, avg_obj: 16, reserve: 0 }, None);
         for i in 0..3 {
             track.push_sample(b"frame", i == 0, i * 1000, false);
         }
@@ -657,7 +647,7 @@ mod tests {
     /// A subscriber joining at any group start gets the codec config.
     #[test]
     fn codec_config_only_on_group_start() {
-        let mut track = LocalTrack::new(16, 64, 16, None);
+        let mut track = LocalTrack::new(CacheArgs { depth: 16, max_obj: 64, avg_obj: 16, reserve: 0 }, None);
         track.codec_config = Some(b"avc1config".to_vec());
         for i in 0..6 {
             track.push_sample(b"frame", i % 3 == 0, i * 1000, false);
@@ -670,7 +660,7 @@ mod tests {
 
     #[test]
     fn video_group_starts_at_sync_sample() {
-        let mut track = LocalTrack::new(16, 64, 16, None);
+        let mut track = LocalTrack::new(CacheArgs { depth: 16, max_obj: 64, avg_obj: 16, reserve: 0 }, None);
         for (i, sync) in [true, false, false, true, false, true].into_iter().enumerate() {
             track.push_sample(b"frame", sync, i as u64 * 1000, false);
         }
@@ -680,7 +670,7 @@ mod tests {
     /// Audio has no sync samples, groups are cut by decode time instead.
     #[test]
     fn audio_group_every_interval() {
-        let mut track = LocalTrack::new(256, 64, 16, None);
+        let mut track = LocalTrack::new(CacheArgs { depth: 256, max_obj: 64, avg_obj: 16, reserve: 0 }, None);
         track.group_interval_us = 1_000_000;
         for i in 0..150u64 {
             track.push_sample(b"frame", true, i * 20_000, false);

@@ -16,8 +16,21 @@ impl RangeFilters {
         filters.iter().map(|filter| filter.encode(version)).collect::<crate::Result<_>>().map(Self)
     }
 
+    /// For a REQUEST_UPDATE: removes the filter parameters of these kinds, each with Length 0.
+    pub fn removing(kinds: &[RangeFilterKind]) -> Self {
+        Self(kinds.iter().map(|kind| (kind.param(), Vec::new())).collect())
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// These parameters after a REQUEST_UPDATE with `update`: a filter parameter it names is replaced as a whole,
+    /// with all its sets and Property Types, or removed by Length 0; one it omits is unchanged
+    /// (draft-ietf-moq-transport-19 §5.1.3).
+    pub fn updated(&self, update: &Self) -> Self {
+        let unchanged = self.0.iter().filter(|(param, _)| !update.0.iter().any(|(updated, _)| updated == param));
+        Self(unchanged.chain(update.0.iter().filter(|(_, bytes)| !bytes.is_empty())).cloned().collect())
     }
 
     pub(crate) fn take(params: &mut MessageParams) -> Self {
@@ -54,6 +67,18 @@ pub enum RangeFilterKind {
     ObjectProperty(VarintKey),
     /// selects tracks of SUBSCRIBE_TRACKS, not objects
     TrackProperty(VarintKey),
+}
+
+impl RangeFilterKind {
+    fn param(self) -> Param {
+        match self {
+            Self::Subgroup => Param::SubgroupFilter,
+            Self::ObjectId => Param::ObjectIdFilter,
+            Self::Priority => Param::PriorityFilter,
+            Self::ObjectProperty(_) => Param::ObjectPropertyFilter,
+            Self::TrackProperty(_) => Param::TrackPropertyFilter,
+        }
+    }
 }
 
 /// One range filter parameter: a value within one of its inclusive ranges passes, the last can be open-ended.
@@ -103,19 +128,9 @@ impl RangeFilter {
         let mut bytes = Vec::new();
         let mut w = version.writer(&mut bytes);
         w.u8(self.set_id);
-        let param = match self.kind {
-            RangeFilterKind::Subgroup => Param::SubgroupFilter,
-            RangeFilterKind::ObjectId => Param::ObjectIdFilter,
-            RangeFilterKind::Priority => Param::PriorityFilter,
-            RangeFilterKind::ObjectProperty(key) => {
-                w.varint(key.get())?;
-                Param::ObjectPropertyFilter
-            }
-            RangeFilterKind::TrackProperty(key) => {
-                w.varint(key.get())?;
-                Param::TrackPropertyFilter
-            }
-        };
+        if let RangeFilterKind::ObjectProperty(key) | RangeFilterKind::TrackProperty(key) = self.kind {
+            w.varint(key.get())?;
+        }
         let mut previous_end = 0;
         for &(start, end) in &self.ranges {
             let invalid = || crate::Error::Unencodable("Range Filter ranges out of order");
@@ -124,7 +139,7 @@ impl RangeFilter {
             w.varint(end.checked_sub(start).ok_or_else(invalid)?)?;
             previous_end = end;
         }
-        Ok((param, bytes))
+        Ok((self.kind.param(), bytes))
     }
 
     fn contains(&self, value: u64) -> bool {

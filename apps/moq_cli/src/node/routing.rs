@@ -8,9 +8,46 @@ fn announcers<'a>(ad: &'a AppData, ns: &'a Namespace) -> impl Iterator<Item = Cl
     ad.namespaces.iter().filter(|(announced, _)| ns.has_prefix(announced)).flat_map(|(_, owners)| owners.iter().copied())
 }
 
-// TODO draft-ietf-moq-transport-18 §8: relays MUST send a SUBSCRIBE to every matching publisher,
-//  relaying picks one; changing it changes the testbed's relays, implement when needed
-/// Single candidate for `ns`: smallest `ClientId` among announcers, else
+/// Whether `nt` is relayed from every publisher of its namespace, by a `--sub` wildcard with `#multi`, as a relay
+/// MUST (draft-ietf-moq-transport-19 §9.3). Else from one, which saves the traffic of the others.
+fn relayed_from_all(ad: &AppData, nt: &NamespaceTrackname) -> bool {
+    ad.sub_multi_wildcards.iter().any(|pattern| pattern.matches(nt))
+}
+
+/// The publishers a relayed SUBSCRIBE of `subscriber` for `nt` goes to, not itself: the connections that announced
+/// its namespace or a prefix of it, all of them or the earliest, see `relayed_from_all`.
+/// - nobody announced it: one `#upstream`, which is asked for what is not known here
+pub(super) fn publishers(ad: &AppData, nt: &NamespaceTrackname, subscriber: ClientId) -> Vec<ClientId> {
+    let mut announced: Vec<ClientId> = announcers(ad, nt.namespace()).filter(|&announcer| announcer != subscriber).collect();
+    announced.sort_unstable();
+    announced.dedup();
+    if announced.is_empty() {
+        announced.extend(ad.upstream_cids.iter().min());
+    }
+    if !relayed_from_all(ad, nt) {
+        announced.truncate(1);
+    }
+    announced
+}
+
+/// `publisher` announced `ns`: the tracks of it that are relayed from every publisher are subscribed from it too
+/// (draft-ietf-moq-transport-19 §9.3).
+pub(super) fn subscribe_relayed_tracks(ad: &mut AppData, ns: &Namespace, publisher: ClientId) {
+    let from_all: Vec<NamespaceTrackname> = ad.local_tracks.keys().filter(|nt| nt.namespace().has_prefix(ns) && relayed_from_all(ad, nt)).cloned().collect();
+    for nt in &from_all {
+        let Some(track) = ad.local_tracks.get_mut(nt) else { continue };
+        let downstream = track.aliases.iter().any(|alias| alias.conn_id == publisher) || track.pending_subscribes.iter().any(|pending| pending.client_id == publisher);
+        let subscribed = track.subscriptions.iter().any(|subscription| subscription.client_id == publisher);
+        let Some(relayed) = track.subscriptions.iter().find(|subscription| subscription.relayed).filter(|_| !downstream && !subscribed) else { continue };
+        // the same track: what it has from before comes from the publishers subscribed so far
+        let options = SubscribeOptions { filter: crate::args::SubArg::default_options().filter, ..relayed.options };
+        info!("conn {publisher} is one more publisher of the relayed {nt}");
+        track.subscriptions.push(TrackSubscription::relayed(publisher, options));
+    }
+}
+
+/// Single candidate for `ns`, for an own `--sub` and for a FETCH, which MAY go to any publisher
+/// (draft-ietf-moq-transport-19 §9.3): smallest `ClientId` among announcers, else
 /// smallest `#upstream`. IDs assign sequentially, so "smallest" ≈ "earliest known".
 pub(super) fn pick_one(ad: &AppData, ns: &Namespace) -> Option<ClientId> {
     announcers(ad, ns).min()
@@ -25,7 +62,7 @@ pub(super) fn pick_one(ad: &AppData, ns: &Namespace) -> Option<ClientId> {
 /// lost its sole source stays sourceless until a genuinely new one appears,
 /// and then resumes at `LocalTrack::resume_location`.
 pub(super) fn sync_sub_track_templates(ad: &mut AppData) {
-    let (cache_depth, cache_max_obj, cache_avg_obj) = (ad.cache_depth, ad.cache_max_obj, ad.cache_avg_obj);
+    let cache = ad.cache;
     for t in ad.sub_track_templates.clone() {
         // Non-multi (including #race): an existing subscription must stick,
         // whichever cid it is — dedup below only catches duplicates of the
@@ -41,7 +78,7 @@ pub(super) fn sync_sub_track_templates(ad: &mut AppData) {
         };
         if candidates.is_empty() { continue; }
         let local = ad.local_tracks.entry(t.track.clone())
-            .or_insert_with(|| LocalTrack::new(cache_depth, cache_max_obj, cache_avg_obj, None));
+            .or_insert_with(|| LocalTrack::new(cache, None));
         // lost every source: resume at the first incomplete object
         // - complete objects after it come again, deduplicated by the cache
         let resume = local.subscriptions.is_empty().then(|| local.resume_location()).flatten();

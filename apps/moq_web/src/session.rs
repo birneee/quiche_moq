@@ -1,13 +1,11 @@
 //! `MoqSession`/`MoqTrack`: the public JS-facing API. `MoqSession::connect`
 //! does the WebTransport + MoQ handshake and starts a background receive
-//! loop (both delegated to `moq_core_async::MoqSession`, the same type
-//! `moq_tokio` uses); `MoqTrack::render_video`/`render_audio` each spawn a
+//! loop (both delegated to `moq_wasm`, the same session type as on
+//! every transport); `MoqTrack::render_video`/`render_audio` each spawn a
 //! task that consumes `next_object()` and decodes it — thin, decode-specific
 //! sugar over the raw object stream, not part of the receive loop itself.
 
 use crate::decode::{decode_object, Decoders};
-use crate::transport::BrowserWebTransport;
-use moq_core_async::AsyncTransport;
 use log::info;
 use moq_core::wire::KeyValuePair;
 use moq_core::{Config, LocalDropQueue, Subscription};
@@ -20,8 +18,8 @@ use web_sys::{js_sys, HtmlCanvasElement, WebTransport, WebTransportStats};
 
 #[wasm_bindgen]
 pub struct MoqSession {
-    session: moq_core_async::MoqSession<BrowserWebTransport>,
-    /// For `transport_stats`, the session actor owns the `BrowserWebTransport` wrapping it.
+    session: moq_wasm::MoqSession,
+    /// For `transport_stats`, the session owns the transport wrapping it.
     wt: WebTransport,
 }
 
@@ -37,13 +35,14 @@ impl MoqSession {
         console_error_panic_hook::set_once();
 
         let config = build_config(&draft)?;
-        let (t, wake) = BrowserWebTransport::connect(relay_url).await?;
-        let wt = t.wt.clone();
-        let (session, receive_loop) = moq_core_async::MoqSession::connect_transport(t, wake, config)
+        let url = relay_url.parse().map_err(|e| JsValue::from_str(&format!("{e}")))?;
+        let wt = WebTransport::new(&relay_url)?;
+        JsFuture::from(wt.ready()).await?;
+        // the server's requests are dropped, which rejects them
+        let (session, _) = moq_wasm::connect_session(moq_wasm::Session::new(wt.clone(), url), config)
             .await
-            .map_err(|e| JsValue::from_str(&format!("{e:?}")))?;
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
         info!("negotiated MoQ session established");
-        spawn_local(receive_loop);
 
         Ok(MoqSession { session, wt })
     }

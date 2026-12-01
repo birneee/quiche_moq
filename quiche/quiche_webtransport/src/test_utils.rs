@@ -49,6 +49,13 @@ pub fn key_pair() -> &'static (PKey<Private>, X509) {
 
 /// Established QUIC and h3 connections, client and server.
 pub fn _init_h3_pipe() -> (Pipe, h3::Connection, h3::Connection) {
+    let (pipe, c_h3, s_h3) = _init_h3_pipe_with(|c| crate::configure_h3(c).unwrap());
+    assert!(crate::webtransport_enabled_by_server(&c_h3));
+    (pipe, c_h3, s_h3)
+}
+
+/// An HTTP/3 connection whose server is configured by `server`.
+pub fn _init_h3_pipe_with(server: impl FnOnce(&mut h3::Config)) -> (Pipe, h3::Connection, h3::Connection) {
     let mut pipe = Pipe::with_config(&mut {
         let (key, cert) = key_pair();
         let mut c = Config::with_boring_ssl_ctx_builder(PROTOCOL_VERSION, {
@@ -88,7 +95,7 @@ pub fn _init_h3_pipe() -> (Pipe, h3::Connection, h3::Connection) {
 
     let mut s_h3 = h3::Connection::with_transport(&mut pipe.server, &{
         let mut c = h3::Config::new().unwrap();
-        crate::configure_h3(&mut c).unwrap();
+        server(&mut c);
         c
     })
     .unwrap();
@@ -97,7 +104,6 @@ pub fn _init_h3_pipe() -> (Pipe, h3::Connection, h3::Connection) {
 
     assert!(matches!(c_h3.poll(&mut pipe.client), Err(h3::Error::Done)));
     assert!(matches!(s_h3.poll(&mut pipe.server), Err(h3::Error::Done)));
-    assert!(crate::webtransport_enabled_by_server(&c_h3));
     (pipe, c_h3, s_h3)
 }
 

@@ -74,12 +74,12 @@ pub(super) fn forward_local_tracks(
 
 /// One subscriber alias's egress: pending resets, then objects.
 pub(super) fn forward_local_alias(
-    cache: &PackedObjectCache,
+    cache: &ObjectCache,
     als: &mut LocalAliasState,
     conns: &mut ConnMap<ConnAppData>,
 ) -> bool {
     let Some(mut moq) = moq_handle_for(conns, als.conn_id) else {
-        als.state.needs_reset.clear();
+        als.state.discard_resets();
         return false;
     };
     // Forward State 0 (draft-ietf-moq-transport-19 §10.2.17): established, but this subscriber
@@ -89,10 +89,14 @@ pub(super) fn forward_local_alias(
     // queued one in `apply_subscription_update`) — that's cleanup, not a new
     // send, so it has to happen even though `forward` skips everything else.
     if !als.forward {
-        cache_to_moq::drain_resets(&mut als.state, &mut moq, als.alias);
+        als.state.pause(cache, moq.session, &mut moq.t, als.alias);
         return false;
     }
-    let progress = cache_to_moq::forward(cache, &mut als.state, &mut moq, als.alias, "local");
+    let progress = als.state.forward(cache, moq.session, &mut moq.t, als.alias);
+    // without a delivery timeout it is to get every object (draft-ietf-moq-transport-19 §8)
+    if als.publish_done.is_none() && als.state.missed() > 0 && moq.session.subscription_delivery_timeout(als.alias).is_none() {
+        als.publish_done = Some(PublishDoneStatus::TooFarBehind);
+    }
     if als.publish_done.is_none() && als.state.range_delivered(cache) {
         als.publish_done = Some(PublishDoneStatus::SubscriptionEnded);
     }

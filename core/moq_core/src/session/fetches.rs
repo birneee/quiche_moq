@@ -10,17 +10,19 @@ pub struct FetchOptions {
     pub priority: u8,
     /// always named, the fetch stream's Group ID deltas depend on it
     pub group_order: GroupOrder,
+    /// FILL_TIMEOUT in ms from draft 18, see `FetchMessage::fill_timeout`
+    pub fill_timeout: Option<u64>,
 }
 
 impl Default for FetchOptions {
     fn default() -> Self {
-        Self { priority: DEFAULT_SUBSCRIBER_PRIORITY, group_order: GroupOrder::Ascending }
+        Self { priority: DEFAULT_SUBSCRIBER_PRIORITY, group_order: GroupOrder::Ascending, fill_timeout: None }
     }
 }
 
 /// Our FETCH.
 pub(super) struct InFetch {
-    group_order: GroupOrder,
+    pub(super) group_order: GroupOrder,
     /// its fetch stream, once it arrived
     stream_id: Option<u64>,
     /// the fetch stream ended, every object was read
@@ -110,9 +112,9 @@ impl OutFetch {
         }
     }
 
-    fn reset(&self, t: &mut impl Transport) {
+    fn reset(&self, code: ResetCode, t: &mut impl Transport) {
         if let Some(stream_id) = self.stream_id {
-            t.reset_stream(stream_id, ResetCode::Canceled);
+            t.reset_stream(stream_id, code);
         }
     }
 }
@@ -120,14 +122,10 @@ impl OutFetch {
 impl<Q: DropQueue> MoqTransportSession<Q> {
     /// Fetches published objects, answered by `Event::FetchOk` or `Event::RequestFailed`, the objects read
     /// with `recv_fetch_entry`.
-    // TODO before draft 15, whose fetch stream names every field of each object
     pub fn fetch(&mut self, kind: FetchKind, options: FetchOptions, t: &mut impl Transport) -> Result<Fetching<Q>> {
-        if !self.effective_version().has_generic_replies() {
-            return Err(Error::Unimplemented);
-        }
         let request_id = self.available_request_id()?;
-        let cm = FetchMessage { subscriber_priority: options.priority, group_order: Some(options.group_order), ..FetchMessage::new(request_id, kind) };
-        self.send_request(request_id, &ControlMessageEnum::Fetch(cm), t)?;
+        let cm = FetchMessage { subscriber_priority: options.priority, group_order: Some(options.group_order), fill_timeout: options.fill_timeout, ..FetchMessage::new(request_id, kind) };
+        self.send_request(request_id, &mut ControlMessageEnum::Fetch(cm), t)?;
         self.fetches.insert(request_id, InFetch { group_order: options.group_order, stream_id: None, finished: false });
         self.next_request_id = self.next_request_id.next();
         Ok(Fetching { obligation: self.obligation(DroppedKind::Fetching, request_id) })
@@ -135,6 +133,7 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
 
     /// The next entry of `fetch`'s stream, an object's payload read with `recv_fetch_pld`.
     /// - `Error::Done` until more arrived, `Error::Fin` once every object was read
+    /// - `Error::TrackEnded` or the stream's reset once the fetch failed
     pub fn recv_fetch_entry(&mut self, fetch: &Fetching<Q>, t: &mut impl Transport) -> Result<FetchEntry> {
         self.assert_created(&fetch.obligation);
         let stream_id = self.fetch_stream(fetch.request_id())?;
@@ -151,7 +150,8 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
     }
 
     fn fetch_stream(&self, request_id: RequestId) -> Result<u64> {
-        let fetch = self.fetches.get(&request_id).ok_or(Error::Fin)?;
+        // failed, e.g. reset by the publisher: not the end of its objects
+        let fetch = self.fetches.get(&request_id).ok_or(Error::TrackEnded)?;
         if fetch.finished {
             return Err(Error::Fin);
         }
@@ -233,10 +233,6 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
 
     /// Why a peer's FETCH is refused before it is handed out.
     pub(super) fn fetch_refusal(&self, cm: &FetchMessage) -> Option<RequestErrorCode> {
-        if !self.effective_version().has_generic_replies() {
-            // TODO fetch streams before draft 15
-            return Some(RequestErrorCode::NotSupported);
-        }
         // §10.12.2: joining an Established subscription or a Pending one, the caller holds it until answered
         let joinable = |id: &RequestId| self.out_requests.contains_key(id) || matches!(self.unanswered_requests.get(id), Some(Unanswered::Subscribe { .. }));
         if let FetchKind::RelativeJoining { joining_request_id, .. } | FetchKind::AbsoluteJoining { joining_request_id, .. } = cm.kind
@@ -252,10 +248,9 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
         (!self.effective_version().has_generic_replies()).then(|| ControlMessageEnum::FetchError(FetchErrorMessage::new(request_id, error_code)))
     }
 
-    pub(crate) fn accept_fetch(&mut self, request_id: RequestId, cm: FetchMessage, ok: crate::request::FetchOk, t: &mut impl Transport) -> FetchResponse<Q> {
+    pub(crate) fn accept_fetch(&mut self, request_id: RequestId, ok: crate::request::FetchOk, t: &mut impl Transport) -> FetchResponse<Q> {
         let version = self.effective_version();
-        // TODO the publisher's DEFAULT_PUBLISHER_GROUP_ORDER
-        let group_order = cm.group_order.unwrap_or(GroupOrder::Ascending);
+        let group_order = ok.group_order;
         let reply = FetchOkMessage::new(request_id, ok.end_of_track, ok.end_location, group_order);
         self.send_response(request_id, &ControlMessageEnum::FetchOk(reply), t);
         self.out_fetches.insert(request_id, OutFetch::new(request_id, version, group_order));
@@ -283,12 +278,22 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
         let out = self.out_fetches.remove(&request_id).ok_or(Error::TrackEnded)?;
         self.control_channel.end_request_stream(request_id, t);
         if out.remaining_payload > 0 {
-            out.reset(t);
+            out.reset(ResetCode::Canceled, t);
             return Err(Error::UnfinishedPayload);
         }
         self.finishing_fetches.push(out);
         self.flush_finishing_fetches(t);
         Ok(())
+    }
+
+    /// Resets `response`'s stream as UNKNOWN_OBJECT_STATUS: the status of its next Object can't be determined
+    /// (draft-ietf-moq-transport-19 §10.12).
+    pub fn reset_fetch_as_unknown(&mut self, mut response: FetchResponse<Q>, t: &mut impl Transport) {
+        let request_id = self.resolve(&mut response.obligation);
+        if let Some(out) = self.out_fetches.remove(&request_id) {
+            out.reset(ResetCode::unknown_object_status(out.version), t);
+        }
+        self.cancel_request_stream(request_id, t);
     }
 
     /// Sends what finished fetch streams still have pending, then their FIN.
@@ -299,7 +304,7 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
     /// Our answer to `request_id` was dropped or cancelled by the subscriber: its stream is reset.
     pub(super) fn reset_fetch_response(&mut self, request_id: RequestId, t: &mut impl Transport) -> bool {
         let Some(out) = self.out_fetches.remove(&request_id) else { return false };
-        out.reset(t);
+        out.reset(ResetCode::Canceled, t);
         true
     }
 }

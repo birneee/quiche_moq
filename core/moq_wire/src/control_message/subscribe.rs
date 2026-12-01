@@ -1,4 +1,5 @@
 use crate::prelude::*;
+use crate::AuthorizationToken;
 use crate::bytes::{from_slice, to_vec, FromBytes, ToBytes};
 use crate::error::{Error, Result};
 use crate::control_message::{decode_request_id, encode_request_id, ControlMessage};
@@ -34,6 +35,8 @@ pub struct SubscribeMessage {
     /// NEW_GROUP_REQUEST, draft 15 on
     pub new_group_request: Option<u64>,
     pub range_filters: RangeFilters,
+    /// AUTHORIZATION TOKEN parameters, for the application to authorize the request
+    pub authorization_tokens: Vec<AuthorizationToken>,
 }
 
 impl SubscribeMessage {
@@ -52,6 +55,7 @@ impl SubscribeMessage {
             rendezvous_timeout: None,
             new_group_request: None,
             range_filters: RangeFilters::default(),
+            authorization_tokens: Vec::new(),
         }
     }
 
@@ -92,6 +96,7 @@ impl ControlMessage for SubscribeMessage {
             }
         }
         self.range_filters.put(&mut params);
+        AuthorizationToken::put(&self.authorization_tokens, &mut params, version)?;
         // fields until draft 14, parameters from draft 15 (draft-16 §9.2.2.3-.5, .8)
         if version < MOQ_VERSION_DRAFT_15 {
             b.u8(self.subscriber_priority);
@@ -143,8 +148,7 @@ impl ControlMessage for SubscribeMessage {
         message.rendezvous_timeout = params.take_varint(Param::RendezvousTimeout);
         message.new_group_request = params.take_varint(Param::NewGroupRequest);
         message.range_filters = RangeFilters::take(&mut params);
-        // TODO authorization, until then tokens are ignored
-        params.take_all_bytes(Param::AuthorizationToken);
+        message.authorization_tokens = AuthorizationToken::take(&mut params, version)?;
         params.finish(version)?;
         Ok(message)
     }
@@ -210,13 +214,25 @@ impl LocationFilter {
     }
 }
 
+/// Draft 7 ends an AbsoluteRange at EndGroup and EndObject plus 1, 0 for the whole group (draft-ietf-moq-transport-07 §6.4.2).
+fn has_end_object(version: Version) -> bool {
+    version.draft() == 7
+}
+
 impl FromBytes for LocationFilter {
     fn from_bytes<M: Mode>(r: &mut Reader<'_, M>, version: Version) -> Result<Self> {
         Ok(match r.varint()? {
             NEXT_GROUP_START_FILTER_ID => Self::NextGroupStart,
             LARGEST_OBJECT_FILTER_ID => Self::LargestObject,
             ABSOLUTE_START_FILTER_ID => Self::AbsoluteStart { start: Location::from_bytes(r, version)? },
-            ABSOLUTE_RANGE_FILTER_ID => Self::AbsoluteRange { start: Location::from_bytes(r, version)?, end_group: r.varint()? },
+            ABSOLUTE_RANGE_FILTER_ID => {
+                let filter = Self::AbsoluteRange { start: Location::from_bytes(r, version)?, end_group: r.varint()? };
+                if has_end_object(version) {
+                    // TODO an end within the group, until then the whole group is delivered
+                    r.varint()?;
+                }
+                filter
+            }
             ty => return Err(Error::ProtocolViolation(format!("unknown filter type {ty}"))),
         })
     }
@@ -230,6 +246,9 @@ impl ToBytes for LocationFilter {
         }
         if let Some(end_group) = self.end_group() {
             w.varint(end_group)?;
+            if has_end_object(version) {
+                w.varint(0)?;
+            }
         }
         Ok(())
     }
@@ -258,6 +277,18 @@ mod tests {
     fn filter_round_trips(#[case] filter: LocationFilter) {
         let bytes = filter.encode(MOQ_VERSION_DRAFT_16).unwrap();
         assert_eq!(LocationFilter::decode(&bytes, MOQ_VERSION_DRAFT_16).unwrap(), filter);
+    }
+
+    /// draft-ietf-moq-transport-07 §6.4.2: an AbsoluteRange ends at EndGroup and EndObject, 0 for the whole group.
+    #[test]
+    fn draft_7_absolute_range_has_an_end_object() {
+        let version = crate::MOQ_VERSION_DRAFT_07;
+        let filter = LocationFilter::AbsoluteRange { start: Location { group: 1, object: 2 }, end_group: 5 };
+        assert_eq!(filter.encode(version).unwrap(), [4, 1, 2, 5, 0]);
+        // ending within group 5, the parameters after it are read too
+        assert_eq!(LocationFilter::decode(&[4, 1, 2, 5, 3], version).unwrap(), filter);
+        let subscribe = SubscribeMessage { filter, forward: true, ..subscribe(version) };
+        assert_eq!(from_slice::<SubscribeMessage>(&to_vec(&subscribe, version).unwrap(), version).unwrap(), subscribe);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Writes received LoC objects to a file or stdout.
 //!
-//! Objects flow through the shared `LocalTrack::cache` (a `PackedObjectCache`).
+//! Objects flow through the shared `LocalTrack::cache` (a `ObjectCache`).
 //! Each `FileOutputState` keeps a `last_written` cursor into that cache.  On
 //! every drain call it pulls the next complete object, encodes it (fMP4 fragment,
 //! raw bytes, or line-delimited text), and writes the result non-blocking.  If
@@ -8,12 +8,19 @@
 //! If the upstream cache evicts an object before this output has written it, the
 //! object is silently skipped — same semantics as the object-cache → subscriber
 //! relay path.
+//!
+//! An object arriving after a later one was written is dropped. With a maximum jitter (`#max_jitter`) an object waits
+//! while an earlier one may still arrive: until a jitter buffer of that maximum delay plays it, by its LOC timestamp,
+//! else that long after it arrived. What is known not to exist, `ObjectCache::first_possible`, isn't waited for.
 
 use std::fs::File;
 use std::io::Write;
+use std::time::{Duration, Instant};
 
 use moq_loc::{LocProperties, Timescale, Timestamp};
-use moq_object_cache::{count_after, CachedObjectRef, ObjectCache, ObjectState, PackedObjectCache};
+use moq_object_cache::{count_after, CachedObjectRef, ObjectCache, ObjectState};
+use moq_playback::{Arrival, JitterBuffer};
+use moq_wire::object::ObjectStatus;
 use crate::fmp4_write;
 use moq_wire::Location;
 
@@ -65,32 +72,54 @@ pub struct FileOutputState {
     buf: Vec<u8>,
     /// Byte offset into `buf` already written to `file`.
     buf_offset: usize,
+    /// With a maximum jitter: how long an object waits for earlier ones that may still arrive.
+    jitter: Option<JitterBuffer>,
+    /// The object waiting for earlier ones, as the jitter buffer noted it, and when it arrived.
+    head: Option<(Location, Arrival, Instant)>,
+    /// When the object waiting is due.
+    due: Option<Instant>,
 }
 
 impl FileOutputState {
-    pub fn new(file: File, kind: OutputKind) -> Self {
-        Self { file, kind, last_written: None, buf: Vec::new(), buf_offset: 0 }
+    /// Without `max_jitter` an object is written once it is the next one cached.
+    pub fn new(file: File, kind: OutputKind, max_jitter: Option<Duration>) -> Self {
+        let jitter = max_jitter.map(|max| JitterBuffer::new(Duration::ZERO, max));
+        Self { file, kind, last_written: None, buf: Vec::new(), buf_offset: 0, jitter, head: None, due: None }
+    }
+
+    /// When an object waiting for earlier ones is due, see `drain`.
+    pub fn due(&self) -> Option<Instant> {
+        self.due
     }
 
     /// Pull the next object(s) from `cache`, encode, and write non-blocking.
-    /// Stops when the fd blocks (remainder stays in `buf`) or the cache is
-    /// exhausted.  Call on every WRITABLE event and after every cache push.
-    pub fn drain(&mut self, cache: &PackedObjectCache) {
+    /// Stops when the fd blocks (remainder stays in `buf`), the cache is
+    /// exhausted, or the next object waits for earlier ones (`due`); `start` is
+    /// where the subscriptions begin, the first object expected.
+    /// Call on every WRITABLE event, after every cache push, and once due.
+    pub fn drain(&mut self, cache: &ObjectCache, start: Option<Location>) {
+        self.due = None;
         drain_pending(&self.file, &mut self.buf, &mut self.buf_offset);
         if !self.buf.is_empty() { return; }
 
         loop {
-            let (obj, state) = match cache.next_after(self.last_written) {
-                Some(o) if o.state() != ObjectState::Progressing => { let s = o.state(); (o, s) }
+            let obj = match cache.next_after(self.last_written) {
+                Some(o) if o.state() != ObjectState::Progressing => o,
                 _ => break,
             };
             let loc = obj.location();
+            if let Some(due) = self.wait(cache, &obj, start) {
+                self.due = Some(due);
+                return;
+            }
+            self.head = None;
             // A canceled object (source stream reset/dropped mid-transfer,
             // e.g. expired past max_cache_duration) never actually received
             // its full payload — see `ObjectMeta::cancel`'s docs. Skip
             // writing anything for it rather than emitting a bare
             // delimiter for content that was never actually received.
-            if state != ObjectState::Canceled {
+            // An Object Status without payload, e.g. End of Group, has no content either.
+            if obj.state() != ObjectState::Canceled && obj.status() == ObjectStatus::Normal {
                 self.stage_object(obj, cache);
             }
             self.last_written = Some(loc);
@@ -100,9 +129,35 @@ impl FileOutputState {
         }
     }
 
+    /// When `obj`, the next cached object, is due while an object before it may still arrive, `None` to write it
+    /// now: without a maximum jitter, if it is the first one expected, or once the jitter buffer plays it.
+    fn wait(&mut self, cache: &ObjectCache, obj: &CachedObjectRef<'_>, start: Option<Location>) -> Option<Instant> {
+        let jitter = self.jitter.as_ref()?;
+        let loc = obj.location();
+        let expected = self.last_written.map(Location::next).or(start)?;
+        if cache.first_possible(expected) >= loc {
+            return None;
+        }
+        // noted once; an earlier object that arrived since is the head then
+        let (_, arrival, arrived) = match self.head {
+            Some(head) if head.0 == loc => head,
+            _ => {
+                let arrived = obj.completed_at().map_or_else(Instant::now, moq_wire::Timestamp::instant);
+                *self.head.insert((loc, jitter.arrived(obj.properties(), arrived), arrived))
+            }
+        };
+        let now = Instant::now();
+        let due = match arrival {
+            Arrival::Sent(sent) => now + jitter.wait(sent, now),
+            Arrival::Late => now,
+            Arrival::Untimed => arrived + jitter.max_delay(),
+        };
+        (due > now).then_some(due)
+    }
+
     /// Copies `obj`'s payload out of `cache` (which may evict it before a
     /// blocking sink finishes draining `buf`) and encodes it into `buf`.
-    fn stage_object(&mut self, obj: CachedObjectRef<'_>, cache: &PackedObjectCache) {
+    fn stage_object(&mut self, obj: CachedObjectRef<'_>, cache: &ObjectCache) {
         let loc = obj.location();
         let payload = obj.readable_from(0);
         let props = LocProperties::from_kvps(obj.properties());
@@ -143,7 +198,7 @@ impl FileOutputState {
                     // sink just ran dry), play it a touch slower so the next
                     // arrival doesn't immediately stutter.
                     let backlog = count_after(cache, Some(loc));
-                    let duration = moq_pacing::PacingThresholds::FRAGMENT_BACKLOG
+                    let duration = moq_playback::pacing::PacingThresholds::FRAGMENT_BACKLOG
                         .scale(nominal_duration as f32, backlog as f32) as u32;
                     *output_decode_time = match prev_decode_time {
                         Some(_) => *output_decode_time + duration as u64,
@@ -171,4 +226,102 @@ fn drain_pending(mut file: &File, buf: &mut Vec<u8>, buf_offset: &mut usize) {
     }
     buf.clear();
     *buf_offset = 0;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use moq_object_cache::NewObject;
+
+    fn loc(group: u64, object: u64) -> Location {
+        Location { group, object }
+    }
+
+    /// A complete single-object group, its end known.
+    fn put_group(cache: &mut ObjectCache, group: u64, payload: &[u8]) {
+        let location = loc(group, 0);
+        cache.begin(NewObject::new(location, payload.len(), moq_wire::Timestamp::now())).unwrap();
+        let mut object = cache.find_mut(location).unwrap();
+        object.unfilled().copy_from_slice(payload);
+        object.advance_write_pos(payload.len());
+        object.note_completed(moq_wire::Timestamp::now());
+        cache.mark_end_of_subgroup(location);
+        cache.mark_end_of_group(location);
+    }
+
+    fn output(max_jitter: Option<Duration>) -> (FileOutputState, tempfile::NamedTempFile) {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        (FileOutputState::new(file.reopen().unwrap(), OutputKind::lines(b'\n'), max_jitter), file)
+    }
+
+    fn written(file: &tempfile::NamedTempFile) -> String {
+        String::from_utf8(std::fs::read(file.path()).unwrap()).unwrap()
+    }
+
+    /// Without a maximum jitter, an object arriving after a later one was written is dropped.
+    #[test]
+    fn without_jitter_a_late_object_is_dropped() {
+        let mut cache = ObjectCache::new(8, 64, 64);
+        let (mut out, file) = output(None);
+        put_group(&mut cache, 0, b"a");
+        put_group(&mut cache, 2, b"c");
+        out.drain(&cache, Some(loc(0, 0)));
+        put_group(&mut cache, 1, b"b");
+        out.drain(&cache, Some(loc(0, 0)));
+        assert_eq!(written(&file), "a\nc\n");
+    }
+
+    /// With one, an object waits while an earlier one may still arrive, the next ones expected don't.
+    #[test]
+    fn with_jitter_an_object_waits_for_earlier_ones() {
+        let mut cache = ObjectCache::new(8, 64, 64);
+        let (mut out, file) = output(Some(Duration::from_secs(10)));
+        put_group(&mut cache, 0, b"a");
+        put_group(&mut cache, 2, b"c");
+        out.drain(&cache, Some(loc(0, 0)));
+        assert_eq!(written(&file), "a\n");
+        assert!(out.due().is_some_and(|due| due > Instant::now()));
+        put_group(&mut cache, 1, b"b");
+        out.drain(&cache, Some(loc(0, 0)));
+        assert_eq!(written(&file), "a\nb\nc\n");
+        assert_eq!(out.due(), None);
+    }
+
+    /// The first object expected is where the subscription starts: a later one cached first waits for it.
+    #[test]
+    fn the_first_object_expected_is_the_start() {
+        let mut cache = ObjectCache::new(8, 64, 64);
+        let (mut out, file) = output(Some(Duration::from_secs(10)));
+        put_group(&mut cache, 1, b"b");
+        out.drain(&cache, Some(loc(0, 0)));
+        assert_eq!(written(&file), "");
+        put_group(&mut cache, 0, b"a");
+        out.drain(&cache, Some(loc(0, 0)));
+        assert_eq!(written(&file), "a\nb\n");
+    }
+
+    /// Once due, the gap is passed over.
+    #[test]
+    fn a_waiting_object_is_written_once_due() {
+        let mut cache = ObjectCache::new(8, 64, 64);
+        let (mut out, file) = output(Some(Duration::from_millis(20)));
+        put_group(&mut cache, 0, b"a");
+        put_group(&mut cache, 2, b"c");
+        out.drain(&cache, Some(loc(0, 0)));
+        std::thread::sleep(Duration::from_millis(30));
+        out.drain(&cache, Some(loc(0, 0)));
+        assert_eq!(written(&file), "a\nc\n");
+    }
+
+    /// An Object Status without payload has no content to write.
+    #[test]
+    fn a_status_is_not_written() {
+        let mut cache = ObjectCache::new(8, 64, 64);
+        let (mut out, file) = output(None);
+        put_group(&mut cache, 0, b"a");
+        put_group(&mut cache, 1, b"");
+        cache.find_mut(loc(1, 0)).unwrap().set_status(ObjectStatus::EndOfGroup);
+        out.drain(&cache, None);
+        assert_eq!(written(&file), "a\n");
+    }
 }

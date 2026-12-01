@@ -4,7 +4,7 @@
 
 use crate::mp4::{find_asc_in_descriptors, find_box_anywhere};
 use log::info;
-use moq_pacing::{Band, PacingThresholds};
+use moq_playback::pacing::{Band, PacingThresholds};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use wasm_bindgen::prelude::*;
@@ -59,23 +59,23 @@ pub(crate) struct AudioPlaybackState {
     prev_ts_us: Option<i64>,
     base_play_time: f64,
     /// Accumulated, pacer-scaled offset from `base_play_time`. Advanced by
-    /// `moq_pacing`-scaled inter-chunk deltas rather than the raw source
+    /// `moq_playback`-paced inter-chunk deltas rather than the raw source
     /// timestamp delta, so the presentation clock can be nudged to drain or
     /// rebuild buffer margin (see `AUDIO_PACING`).
     output_elapsed_s: f64,
 }
 
-/// Speed curve for audio presentation pacing. Buffer level is milliseconds
+/// Pacing of audio presentation. Buffer level is milliseconds
 /// of lead: how far ahead of `ctx.current_time()` the presentation timeline
 /// (`base_play_time + output_elapsed_s`) currently sits. `base_play_time`
 /// starts 200ms ahead (see `init_audio_decoder`), so these bands are
 /// centered around that target lead.
 const AUDIO_PACING: PacingThresholds<'static> = PacingThresholds {
     bands: &[
-        Band { above: /* 400ms lead */ 400.0, speed: 0.90 },
-        Band { above: /* 250ms lead */ 250.0, speed: 0.95 },
-        Band { above: /* 0ms lead   */ 0.0, speed: 1.0 },
-        Band { above: /* starved/behind */ f32::NEG_INFINITY, speed: 1.05 },
+        Band { above: /* 400ms lead */ 400.0, factor: 0.90 },
+        Band { above: /* 250ms lead */ 250.0, factor: 0.95 },
+        Band { above: /* 0ms lead   */ 0.0, factor: 1.0 },
+        Band { above: /* starved/behind */ f32::NEG_INFINITY, factor: 1.05 },
     ],
 };
 

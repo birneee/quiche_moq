@@ -2,6 +2,8 @@
 
 use super::*;
 use crate::args::SubArg;
+use quiche_moq::wire::NamespaceTuple;
+use quiche_moq::PublishOptions;
 
 /// Whether a downstream SUBSCRIBE for `local` can be answered now: it has no
 /// upstream subscription, or one resolved. See `PendingSubscribe`.
@@ -11,25 +13,24 @@ pub(super) fn local_track_ready(local: &LocalTrack) -> bool {
 
 /// Accepts a SUBSCRIBE for a locally-served or relayed track.
 /// - Creates `LocalTrack` if needed.
-/// - Ensures a `TrackSubscription` toward `relay_via`, no-op if one for that
+/// - Ensures a `TrackSubscription` toward each of `relay_via`, no-op where one for that
 ///   `client_id` exists.
 /// - If the track isn't `local_track_ready` yet (a fresh relayed track whose
 ///   upstream subscription hasn't resolved), defers to `local.pending_subscribes`
 ///   instead of answering immediately — `drive_pending_subscribes` resolves it
 ///   later. Otherwise registers the new alias for cache forwarding right away.
 pub(super) fn accept_local_subscription(
-    moq: &mut MoqHandle, handles: &mut Handles, ad: &mut AppData, cid: ClientId, request: Request<Subscribe>, relay_via: Option<ClientId>,
+    moq: &mut MoqHandle, handles: &mut Handles, ad: &mut AppData, cid: ClientId, request: Request<Subscribe>, relay_via: &[ClientId],
 ) {
     let nt = &request.message().namespace_trackname.clone();
     if !ad.local_tracks.contains_key(nt) {
         let mut t = ad.new_local_track();
-        t.relayed = relay_via.is_some();
+        t.relayed = !relay_via.is_empty();
         ad.local_tracks.insert(nt.clone(), t);
     }
     let local = ad.local_tracks.get_mut(nt).unwrap();
-    if let Some(pub_id) = relay_via
-        && !local.subscriptions.iter().any(|s| s.client_id == pub_id)
-    {
+    for &pub_id in relay_via {
+        if local.subscriptions.iter().any(|s| s.client_id == pub_id) { continue; }
         // draft-16 §9.2.2.2: a relay SHOULD NOT forward a subscriber's delivery timeout upstream
         let forward = local.upstream_forward(ad.prewarm, [request.message().forward]) == Some(true);
         // an absolute start goes upstream as is, a later subscriber starting before gets the rest by `fill`
@@ -52,15 +53,17 @@ pub(super) fn accept_local_subscription(
 /// of `accept_local_subscription` so `drive_pending_subscribes` can call it
 /// once a deferred track becomes ready, without redoing the `relay_via`/
 /// `LocalTrack`-creation steps (already done when the SUBSCRIBE first
-/// arrived). `largest` is the Largest Object reported in SUBSCRIBE_OK, the
-/// filter resolves against it (draft-16 §5.1.2).
+/// arrived). `largest` is the Largest Object the cache held then: SUBSCRIBE_OK reports it, or the later
+/// one a publisher of a relayed track told, and the filter resolves against it (draft-16 §5.1.2).
 pub(super) fn finish_accept_local_subscription(
     moq: &mut MoqHandle, handles: &mut Handles, local: &mut LocalTrack, cid: ClientId, request: Request<Subscribe>, largest: Option<Location>,
 ) {
     let sub = request.message();
     let (nt, filter, priority, forward) = (sub.namespace_trackname.clone(), sub.filter, sub.subscriber_priority, sub.forward);
+    let group_order = local.group_order(sub.group_order);
     let request_id = request.request_id();
-    let ok = SubscribeOk { largest_location: largest, max_cache_duration: local.max_cache_duration };
+    let largest = largest.max(local.upstream_largest);
+    let ok = SubscribeOk { largest_location: largest, track_properties: local.track_properties.clone() };
     let Ok(publication) = moq.session.accept_request(request, ok, &mut moq.t) else {
         info!("conn {cid} subscription {nt} cancelled before it was answered");
         return;
@@ -70,12 +73,10 @@ pub(super) fn finish_accept_local_subscription(
     moq.session.set_out_track_priority(alias, priority, false, &mut moq.t);
     let range = FilterRange::resolve(filter, largest);
     // what the upstream subscription doesn't deliver is fetched (`fill`)
-    // TODO also for a REQUEST_UPDATE to Forward 1 or to an earlier start, it changes the testbed's race
-    //  switches, implement when needed
     if let Some(start) = range.start.filter(|_| forward && local.relayed) {
         local.fill.want(start);
     }
-    local.aliases.push(LocalAliasState { conn_id: cid, alias, request_id, priority, publish_done: None, forward, joining_location: largest, state: CacheToMoq::filtered(range) });
+    local.aliases.push(LocalAliasState { conn_id: cid, alias, request_id, priority, publish_done: None, forward, joining_location: largest, state: Serving::filtered(range).in_group_order(group_order) });
     info!("conn {cid} accept subscription {nt}");
 }
 
@@ -102,36 +103,72 @@ pub(super) fn drop_withdrawn_subscribe(cid: ClientId, request_id: RequestId, ad:
 
 /// Applies a downstream subscriber's REQUEST_UPDATE changing Forward State
 /// and/or SUBSCRIPTION_FILTER (e.g. a `#race` promotion) to its `LocalAliasState`.
-/// - filter change moves `CacheToMoq`'s `range`, see `CacheToMoq::refilter`
+/// - filter change moves the `Serving`'s range, see `Serving::refilter`
 pub(super) fn apply_subscription_update(cid: ClientId, request_id: RequestId, forward: Option<bool>, filter: Option<LocationFilter>, ad: &mut AppData) {
     for track in ad.local_tracks.values_mut() {
-        let largest = track.largest();
-        let Some(als) = track.aliases.iter_mut().find(|a| a.conn_id == cid && a.request_id == request_id)
-        else { continue };
-        als.update(largest, forward, filter);
-        break;
+        if track.update_alias(cid, request_id, forward, filter) {
+            break;
+        }
     }
 }
 
-/// The subscriber's PUBLISH_OK to our PUBLISH `request_id` of `track`: its Forward State, filter and
-/// priority (draft-ietf-moq-transport-18 §10.5), a relative filter against the Largest Location the PUBLISH named.
-// TODO its delivery timeouts
+/// The subscriber's PUBLISH_OK to our PUBLISH `request_id` of `track`: its Forward State, filter, priority
+/// and Group Order (draft-ietf-moq-transport-18 §10.5), a relative filter against the Largest Location the
+/// PUBLISH named. Its delivery timeouts are the session's to apply.
 fn apply_publish_ok(cid: ClientId, moq: &mut MoqHandle, request_id: RequestId, ok: &PublishOkMessage, track: &mut LocalTrack) {
     let Some(als) = track.aliases.iter_mut().find(|a| a.conn_id == cid && a.request_id == request_id) else { return };
     let published_largest = als.joining_location;
-    als.update(published_largest, Some(ok.forward), Some(ok.filter));
+    als.update(&track.cache, published_largest, Some(ok.forward), Some(ok.filter));
     als.priority = ok.subscriber_priority;
+    if let Some(group_order) = ok.group_order {
+        als.state.set_group_order(group_order);
+    }
     moq.session.set_out_track_priority(als.alias, als.priority, false, &mut moq.t);
 }
 
 /// Answers a REQUEST_UPDATE with the LARGEST_OBJECT of the track it updates,
 /// which needs the cache.
-pub(super) fn answer_request_update(cid: ClientId, moq: &mut MoqHandle, ad: &AppData, request: Request<RequestUpdate>) {
+pub(super) fn answer_request_update(cid: ClientId, moq: &mut MoqHandle, handles: &mut Handles, ad: &AppData, request: Request<RequestUpdate>) {
     let existing_request_id = request.message().existing_request_id;
+    let prefix_subscribed = handles.namespace_subscriptions.contains_key(&existing_request_id) || handles.tracks_subscriptions.contains_key(&existing_request_id);
+    if let Some(prefix) = request.message().track_namespace_prefix.clone().filter(|_| prefix_subscribed) {
+        move_prefix_subscription(cid, moq, handles, request, prefix);
+        return;
+    }
     let largest = ad.local_tracks.values()
         .find(|track| track.aliases.iter().any(|a| a.conn_id == cid && a.request_id == existing_request_id))
         .and_then(|track| track.largest());
     moq.session.accept_request(request, largest, &mut moq.t).expect(ANSWERED_ON_ARRIVAL);
+}
+
+/// A namespace or tracks subscriber moves to `prefix`, unless it overlaps another of its kind
+/// (draft-ietf-moq-transport-19 §10.2.19). The namespaces named outside it are done, told before REQUEST_OK by
+/// their suffix after the old prefix.
+fn move_prefix_subscription(cid: ClientId, moq: &mut MoqHandle, handles: &mut Handles, request: Request<RequestUpdate>, prefix: NamespaceTuple) {
+    let existing_request_id = request.message().existing_request_id;
+    let overlapping = match handles.namespace_subscriptions.contains_key(&existing_request_id) {
+        true => overlaps_another(handles.namespace_subscriptions.iter().map(|(id, s)| (*id, &s.prefix)), existing_request_id, &prefix),
+        false => overlaps_another(handles.tracks_subscriptions.iter().map(|(id, s)| (*id, &s.prefix)), existing_request_id, &prefix),
+    };
+    if overlapping {
+        info!("conn {cid} reject prefix update to {prefix}: overlaps another");
+        moq.session.reject_request(request, RequestErrorCode::PrefixOverlap, &mut moq.t).expect(ANSWERED_ON_ARRIVAL);
+        return;
+    }
+    if let Some(NamespaceSubscriber { prefix: old, handle, named }) = handles.namespace_subscriptions.get_mut(&existing_request_id) {
+        for ns in named.extract_if(|ns| !ns.starts_with(&prefix)) {
+            moq.session.send_namespace_done(handle, ns.suffix(old).expect("named under the prefix"), &mut moq.t).ok();
+        }
+        *old = prefix.clone();
+    } else if let Some(subscriber) = handles.tracks_subscriptions.get_mut(&existing_request_id) {
+        subscriber.prefix = prefix.clone();
+    }
+    info!("conn {cid} move prefix subscription to {prefix}");
+    moq.session.accept_request(request, None, &mut moq.t).expect(ANSWERED_ON_ARRIVAL);
+}
+
+fn overlaps_another<'a>(mut prefixes: impl Iterator<Item = (RequestId, &'a NamespaceTuple)>, request_id: RequestId, prefix: &NamespaceTuple) -> bool {
+    prefixes.any(|(id, other)| id != request_id && other.overlaps(prefix))
 }
 
 /// Requests answered in the tick they are handed out can't be cancelled yet.
@@ -274,7 +311,8 @@ pub(super) fn sync_namespace_subscribers(r: &mut Runner) {
 
 /// Accepts a SUBSCRIBE_TRACKS unless its prefix overlaps another's (draft-ietf-moq-transport-18 §10.19).
 pub(super) fn answer_subscribe_tracks(cid: ClientId, moq: &mut MoqHandle, handles: &mut Handles, request: Request<SubscribeTracks>) {
-    let (prefix, forward) = (request.message().prefix.clone(), request.message().forward);
+    let message = request.message();
+    let (prefix, forward, group_order, defaults) = (message.prefix.clone(), message.forward, message.group_order, message.defaults.clone());
     if handles.tracks_subscriptions.values().any(|s| s.prefix.overlaps(&prefix)) {
         info!("conn {cid} reject tracks subscription {prefix}: overlaps another");
         moq.session.reject_request(request, RequestErrorCode::PrefixOverlap, &mut moq.t).expect(ANSWERED_ON_ARRIVAL);
@@ -283,7 +321,7 @@ pub(super) fn answer_subscribe_tracks(cid: ClientId, moq: &mut MoqHandle, handle
     let request_id = request.request_id();
     let handle = moq.session.accept_request(request, (), &mut moq.t).expect(ANSWERED_ON_ARRIVAL);
     info!("conn {cid} accept tracks subscription {prefix}");
-    handles.tracks_subscriptions.insert(request_id, TracksSubscriber { prefix, forward, handle, published: HashMap::new() });
+    handles.tracks_subscriptions.insert(request_id, TracksSubscriber { prefix, forward, group_order, defaults, handle, published: HashMap::new() });
 }
 
 /// PUBLISH to each tracks subscriber of the tracks under its prefix as they appear, except those
@@ -319,12 +357,17 @@ pub(super) fn sync_tracks_subscribers(r: &mut Runner) {
                     || ad.rendezvous.iter().any(|held| held.client_id == cid && &held.request.message().namespace_trackname == nt);
                 if own { continue; }
                 let largest = track.largest();
-                match moq.session.publish_track(nt.clone(), quiche_moq::wire::KeyValuePairs::new(), subscriber.forward, largest, &mut moq.t) {
+                let defaults = &subscriber.defaults;
+                let options = PublishOptions { forward: subscriber.forward, largest_location: largest, defaults: defaults.clone() };
+                match moq.session.publish_track(nt.clone(), track.track_properties.clone(), options, &mut moq.t) {
                     Ok(publication) => {
                         let (request_id, alias) = (publication.request_id(), publication.track_alias());
                         publications.insert(request_id, publication);
                         subscriber.published.insert(nt.clone(), Some(request_id));
-                        track.aliases.push(LocalAliasState { conn_id: cid, alias, request_id, priority: DEFAULT_SUBSCRIBER_PRIORITY, publish_done: None, forward: subscriber.forward, joining_location: largest, state: CacheToMoq::new() });
+                        let priority = defaults.subscriber_priority.unwrap_or(DEFAULT_SUBSCRIBER_PRIORITY);
+                        let state = defaults.filter.map_or_else(Serving::new, |filter| Serving::filtered(FilterRange::resolve(filter, largest)));
+                        let state = state.in_group_order(track.group_order(subscriber.group_order));
+                        track.aliases.push(LocalAliasState { conn_id: cid, alias, request_id, priority, publish_done: None, forward: subscriber.forward, joining_location: largest, state });
                         info!("conn {cid} publish track {nt} for its tracks subscription");
                     }
                     // no bidirectional stream for it (draft-ietf-moq-transport-18 §6.1)
@@ -347,7 +390,7 @@ pub(super) fn sync_tracks_subscribers(r: &mut Runner) {
 pub(super) fn send_active_publishes(r: &mut Runner) {
     let (conns, ad) = r.endpoint.mut_conns_and_app_data();
     if !ad.active_pub_tracks.is_empty() {
-        let (cache_depth, cache_max_obj, cache_avg_obj) = (ad.cache_depth, ad.cache_max_obj, ad.cache_avg_obj);
+        let cache = ad.cache;
         let all_cids: Vec<ClientId> = conns.iter()
             .map(|(cid, _)| cid)
             .collect();
@@ -363,9 +406,10 @@ pub(super) fn send_active_publishes(r: &mut Runner) {
             for apt in entry.iter_mut() {
                 if apt.request_id.is_none() {
                     let local = ad.local_tracks.entry(apt.track.clone())
-                        .or_insert_with(|| LocalTrack::new(cache_depth, cache_max_obj, cache_avg_obj, None));
+                        .or_insert_with(|| LocalTrack::new(cache, None));
                     let largest = local.largest();
-                    match moq.session.publish_track(apt.track.clone(), quiche_moq::wire::KeyValuePairs::new(), true, largest, &mut moq.t) {
+                    let options = PublishOptions { largest_location: largest, ..PublishOptions::default() };
+                    match moq.session.publish_track(apt.track.clone(), local.track_properties.clone(), options, &mut moq.t) {
                         Ok(publication) => {
                             let (rid, alias) = (publication.request_id(), publication.track_alias());
                             conn.app_data.handles.publications.insert(rid, publication);
@@ -374,15 +418,14 @@ pub(super) fn send_active_publishes(r: &mut Runner) {
                             // SUBSCRIBE — `publish_done`
                             // never applies (this track's `subscriptions` is empty
                             // unless it's also independently relay-fed).
-                            local.aliases.push(LocalAliasState { conn_id: cid, alias, request_id: rid, priority: DEFAULT_SUBSCRIBER_PRIORITY, publish_done: None, forward: true, joining_location: largest, state: CacheToMoq::new() });
+                            local.aliases.push(LocalAliasState { conn_id: cid, alias, request_id: rid, priority: DEFAULT_SUBSCRIBER_PRIORITY, publish_done: None, forward: true, joining_location: largest, state: Serving::new() });
                             info!("conn {cid} publish track {}", apt.track);
                         }
                         // e.g. before SERVER_SETUP: retried next tick
                         Err(moq_core::Error::RequestBlocked) => {}
                         Err(e) => { error!("publish_track {}: {e:?}", apt.track); }
                     }
-                } else {
-                    let rid = apt.request_id.unwrap();
+                } else if let Some(rid) = apt.request_id {
                     match conn.app_data.responses.take_publish(rid) {
                         Some(Ok(ok)) => {
                             info!("conn {cid} accepted publish {}", apt.track);
@@ -422,14 +465,15 @@ pub(super) fn answer_publish(cid: ClientId, moq: &mut MoqHandle, handles: &mut H
             info!("conn {cid} publish {nt} starts the ended track afresh");
             ad.local_tracks.remove(&nt);
         }
-        let (cache_depth, cache_max_obj, cache_avg_obj) = (ad.cache_depth, ad.cache_max_obj, ad.cache_avg_obj);
+        let cache = ad.cache;
         let local = ad.local_tracks.entry(nt.clone())
-            .or_insert_with(|| LocalTrack::new(cache_depth, cache_max_obj, cache_avg_obj, None));
+            .or_insert_with(|| LocalTrack::new(cache, None));
         // draft-ietf-moq-transport-19 §9.2: Forward 1 if a subscriber has it; without subscribers too,
         // cached for later ones, Forward 0 only while all are paused (a relay MAY pause until there are some, §9.5)
         // the SUBSCRIBEs held for this publisher are its subscribers too
         let held = ad.rendezvous.iter().filter(|h| h.request.message().namespace_trackname == nt).map(|h| h.request.message().forward);
         let forward = local.upstream_forward(ad.prewarm, held).unwrap_or(true);
+        local.track_properties = request.message().track_properties.clone();
         local.subscriptions.push(TrackSubscription::from_accepted_publish(cid, request_id, alias, forward));
         info!("conn {cid} accept publish {nt} (passive --pub wildcard)");
         let ok = quiche_moq::PublishOk { forward, ..Default::default() };
@@ -505,35 +549,31 @@ fn route_subscribe(
     // here, or a pure relay with `--pub "*"#passive` would swallow every
     // SUBSCRIBE into an empty, unfed local track instead of relay-forwarding it.)
     if ad.local_tracks.contains_key(&nt) {
-        accept_local_subscription(moq, handles, ad, cid, request, None);
+        accept_local_subscription(moq, handles, ad, cid, request, &[]);
         return None;
     }
     // Known namespace (via another peer's announcement or an #upstream
     // connection), matched by a passive --sub namespace/global wildcard:
     // accept immediately and relay-forward it — `accept_local_subscription`
     // ensures a `TrackSubscription` toward `pub_id` exists.
-    if ad.sub_passive_wildcards.iter().any(|p| p.matches(&nt))
-        && let Some(pub_id) = pick_one(ad, nt.namespace())
-    {
-        accept_local_subscription(moq, handles, ad, cid, request, Some(pub_id));
-        return None;
+    if ad.sub_passive_wildcards.iter().any(|p| p.matches(&nt)) {
+        let publishers = publishers(ad, &nt, cid);
+        if !publishers.is_empty() {
+            accept_local_subscription(moq, handles, ad, cid, request, &publishers);
+            return None;
+        }
     }
     Some(request)
 }
 
-// TODO: namespace announcements are currently gated only by whether any
-// passive --sub wildcard is configured (all-or-nothing). Add a mechanism to
-// restrict *who* may announce / *which* namespaces are accepted (e.g. an
-// allow-list or per-connection policy), instead of trusting any connected
-// peer once relay-forwarding is on.
 /// Accepts every namespace an `#upstream` connection announces, otherwise
-/// the ones this node relays or subscribes to.
+/// the ones this node relays or subscribes to: `--sub "*"` accepts any, `--sub "NS--*"` only NS.
 pub(super) fn answer_publish_namespace(
     cid: ClientId, moq: &mut MoqHandle, ad: &mut AppData, request: Request<PublishNamespace>, upstream: bool,
 ) {
     let ns = request.message().track_namespace().clone();
     let want = upstream
-        || !ad.sub_passive_wildcards.is_empty()
+        || ad.sub_passive_wildcards.iter().any(|p| p.matches_namespace(&ns))
         || ad.relay_namespace.iter().any(|p| p.matches_namespace(&ns))
         || ad.sub_track_templates.iter().any(|t| t.track.namespace().has_prefix(&ns));
     if !want {
@@ -548,6 +588,7 @@ pub(super) fn answer_publish_namespace(
         info!("conn {cid} accept namespace {ns}");
     }
     sync_sub_track_templates(ad);
+    subscribe_relayed_tracks(ad, &ns, cid);
     moq.session.accept_request(request, (), &mut moq.t).expect(ANSWERED_ON_ARRIVAL);
 }
 

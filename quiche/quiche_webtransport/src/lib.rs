@@ -54,6 +54,13 @@ pub const WT_CLOSE_SESSION: u64 = 0x2843;
 /// SETTINGS_WT_ENABLED of draft-ietf-webtrans-http3-16 §3.1, each draft has its own codepoint (§7.1).
 pub const WT_ENABLED_DRAFT_16_H3_SETTINGS_PARAMETER_ID: u64 = 0x2c7cf000;
 
+/// SETTINGS_WT_ENABLED from draft-ietf-webtrans-http3-17 (§9.2), which drops SETTINGS_WT_MAX_SESSIONS. Its wire
+/// format is draft 16's for what is used here: flow control (§5) stays off, no SETTINGS_WT_INITIAL_MAX_* is sent.
+pub const WT_ENABLED_H3_SETTINGS_PARAMETER_ID: u64 = 0x20b8933b;
+
+/// The SETTINGS_WT_ENABLED codepoints of drafts 16 and 17, one per draft (draft-ietf-webtrans-http3-17 §7.1).
+const WT_ENABLED_IDS: [u64; 2] = [WT_ENABLED_DRAFT_16_H3_SETTINGS_PARAMETER_ID, WT_ENABLED_H3_SETTINGS_PARAMETER_ID];
+
 /// Resets the streams of a terminated session, a protocol error code (draft-ietf-webtrans-http3-16 §6).
 pub const WT_SESSION_GONE: u64 = 0x170d7b68;
 /// Rejects a stream beyond the buffered ones of sessions not established yet (§4.6).
@@ -61,8 +68,7 @@ pub const WT_BUFFERED_STREAM_REJECTED: u64 = 0x3994bd84;
 /// Closes the connection on a malformed HTTP Datagram (RFC 9297 §5.2).
 pub const H3_DATAGRAM_ERROR: u64 = 0x33;
 
-/// Configure H3 for WebTransport: draft 16, and the settings of drafts 2 and 13 for older peers.
-// TODO SETTINGS_WT_ENABLED of draft 17 (0x20b8933b), its wire format differs only in what we don't do
+/// Configure H3 for WebTransport: drafts 16 and 17, and the settings of drafts 2 and 13 for older peers.
 pub fn configure_h3(c: &mut quiche::h3::Config) -> core::result::Result<(), quiche::h3::Error> {
     c.enable_extended_connect(true);
     c.enable_webtransport_streams(true);
@@ -70,13 +76,20 @@ pub fn configure_h3(c: &mut quiche::h3::Config) -> core::result::Result<(), quic
         (ENABLE_WEBTRANSPORT_H3_SETTINGS_PARAMETER_ID, 1),
         (WT_MAX_SESSIONS_H3_SETTINGS_PARAMETER_ID, 1),
         (WT_ENABLED_DRAFT_16_H3_SETTINGS_PARAMETER_ID, 1),
+        (WT_ENABLED_H3_SETTINGS_PARAMETER_ID, 1),
     ])?;
     Ok(())
 }
 
-/// Whether the peer speaks draft 16: it sent SETTINGS_WT_ENABLED (§7.1).
-pub(crate) fn draft_16_by_peer(c: &quiche::h3::Connection) -> bool {
-    c.peer_settings_raw().into_iter().flatten().any(|&setting| setting == (WT_ENABLED_DRAFT_16_H3_SETTINGS_PARAMETER_ID, 1))
+/// Whether the peer speaks draft 16 or 17: it sent SETTINGS_WT_ENABLED (§7.1).
+pub(crate) fn draft_16_on_by_peer(c: &quiche::h3::Connection) -> bool {
+    c.peer_settings_raw().into_iter().flatten().any(|&(key, value)| WT_ENABLED_IDS.contains(&key) && value == 1)
+}
+
+/// A server's SETTINGS_WT_ENABLED above 1, a connection error of type H3_SETTINGS_ERROR for its client
+/// (draft-ietf-webtrans-http3-17 §3.1).
+pub(crate) fn wt_enabled_invalid(c: &quiche::h3::Connection) -> bool {
+    c.peer_settings_raw().into_iter().flatten().any(|&(key, value)| WT_ENABLED_IDS.contains(&key) && value > 1)
 }
 
 /// Check if the H3 peer has enabled WebTransport.
@@ -86,22 +99,11 @@ pub fn webtransport_enabled_by_server(c: &quiche::h3::Connection) -> bool {
         return false;
     }
 
-    for &(key, value) in c.peer_settings_raw().into_iter().flatten() {
-        match key {
-            ENABLE_WEBTRANSPORT_H3_SETTINGS_PARAMETER_ID | WT_ENABLED_DRAFT_16_H3_SETTINGS_PARAMETER_ID => {
-                if value == 1 {
-                    return true;
-                }
-            }
-            WT_MAX_SESSIONS_H3_SETTINGS_PARAMETER_ID => {
-                if value > 0 {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-    }
-    false
+    c.peer_settings_raw().into_iter().flatten().any(|&(key, value)| match key {
+        ENABLE_WEBTRANSPORT_H3_SETTINGS_PARAMETER_ID | WT_ENABLED_DRAFT_16_H3_SETTINGS_PARAMETER_ID | WT_ENABLED_H3_SETTINGS_PARAMETER_ID => value == 1,
+        WT_MAX_SESSIONS_H3_SETTINGS_PARAMETER_ID => value > 0,
+        _ => false,
+    })
 }
 
 #[cfg(test)]
@@ -110,6 +112,24 @@ mod tests {
     use crate::{Error, WT_CLOSE_SESSION};
     use quiche::h3::NameValue;
     use quiche::h3;
+
+    /// A server of draft 17 only: SETTINGS_WT_ENABLED, no SETTINGS_WT_MAX_SESSIONS (draft-ietf-webtrans-http3-17
+    /// §3.1); a value above 1 is a settings error for the client.
+    #[test]
+    fn a_draft_17_server_enables_webtransport() {
+        let draft_17 = |value: u64| move |c: &mut h3::Config| {
+            c.enable_extended_connect(true);
+            c.set_additional_settings(vec![(crate::WT_ENABLED_H3_SETTINGS_PARAMETER_ID, value)]).unwrap();
+        };
+        let (_, c_h3, _) = crate::test_utils::_init_h3_pipe_with(draft_17(1));
+        assert!(crate::webtransport_enabled_by_server(&c_h3));
+        assert!(crate::draft_16_on_by_peer(&c_h3));
+
+        let (mut pipe, mut c_h3, _) = crate::test_utils::_init_h3_pipe_with(draft_17(2));
+        assert!(!crate::webtransport_enabled_by_server(&c_h3));
+        crate::Connection::new(false).poll_h3(&mut c_h3, &mut pipe.client);
+        assert_eq!(pipe.client.local_error().map(|e| e.error_code), Some(h3::WireErrorCode::SettingsError as u64));
+    }
 
     #[test]
     fn send_on_unidirectional_stream() {

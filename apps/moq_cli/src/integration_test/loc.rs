@@ -41,7 +41,7 @@ fn every_object_has_timestamp() {
 
     write_and_close(pub_w, TEST_LINES);
 
-    std::thread::sleep(Duration::from_millis(600));
+    let output = wait_for_file_len(&out_path, TEST_LINES.len(), Duration::from_secs(5));
 
     let after_us = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as u64;
 
@@ -52,7 +52,6 @@ fn every_object_has_timestamp() {
     unsafe { libc::close(pub_r) };
 
     // Sanity: the line objects were actually delivered before inspecting qlog.
-    let output = std::fs::read(&out_path).unwrap();
     assert_eq!(output, TEST_LINES);
 
     // Scan every qlog file written during the run for a Timestamp KVP on a
@@ -93,7 +92,7 @@ fn every_object_has_timestamp() {
 
 /// Regression test: `push_sample`'s multi-object groups used to leak one
 /// stream per Group (retroactive `end_of_subgroup` marking arrived after
-/// `CacheToMoq` had already marked the Group `completed`, so it
+/// `Serving` had already marked the Group `completed`, so it
 /// was never FIN'd), eventually exhausting the connection's stream budget
 /// and stalling delivery. Publishes more sync-sample Groups than the
 /// 100-stream initial budget, paced like a real stream.

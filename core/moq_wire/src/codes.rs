@@ -84,6 +84,12 @@ codes! {
     }
 }
 
+impl RequestErrorCode {
+    /// UNKNOWN_STATUS_IN_RANGE of draft 15 (draft-ietf-moq-transport-15 §9.8), a FETCH whose range has an Object
+    /// of unknown status: the value later drafts give UNSUPPORTED_EXTENSION.
+    pub const UNKNOWN_STATUS_IN_RANGE_DRAFT_15: Self = Self::UnsupportedExtension;
+}
+
 codes! {
     /// Why a publication ended, in PUBLISH_DONE (draft-16 §9.15).
     PublishDoneStatus: u64 {
@@ -93,6 +99,8 @@ codes! {
         TrackEnded = 0x2,
         /// The end of the subscription filter is reached.
         SubscriptionEnded = 0x3,
+        /// The subscriber is too slow for what the publisher keeps (draft-ietf-moq-transport-19 §8).
+        TooFarBehind = 0x5,
         /// A relay detected a malformed track.
         MalformedTrack = 0x12,
     }
@@ -105,10 +113,22 @@ codes! {
         Canceled = 0x1,
         DeliveryTimeout = 0x2,
         SessionClosed = 0x3,
+        /// from draft 18, see [`ResetCode::unknown_object_status`]
+        UnknownObjectStatus = 0x6,
     }
 }
 
 impl ResetCode {
+    /// A FETCH's next Object is of unknown status (draft-ietf-moq-transport-19 §3.3.4): 0x4 in drafts 16 and 17,
+    /// no code of its own before.
+    pub fn unknown_object_status(version: crate::Version) -> Self {
+        match version.draft() {
+            18.. => Self::UnknownObjectStatus,
+            16.. => Self::Other(0x4),
+            _ => Self::InternalError,
+        }
+    }
+
     /// As a WebTransport stream error, limited to 32 bits: larger codes become INTERNAL_ERROR.
     pub fn to_u32(self) -> u32 {
         u32::try_from(u64::from(self)).unwrap_or(u64::from(ResetCode::InternalError) as u32)

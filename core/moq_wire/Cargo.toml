@@ -10,11 +10,14 @@ keywords = ["moq", "quic", "media", "streaming", "webtransport"]
 categories = ["network-programming", "encoding", "no-std"]
 
 [features]
+# `Timestamp::now()`
+std = ["dep:web-time"]
 qlog = ["dep:serde_json"]
 
 [dependencies]
 moq_wire_primitives = { path = "../moq_wire_primitives", version = "0.1.0" }
 serde_json = { workspace = true, optional = true }
+web-time = { workspace = true, optional = true }
 
 [dev-dependencies]
 rstest = { workspace = true }

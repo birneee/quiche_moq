@@ -76,6 +76,19 @@ impl<Q: DropQueue> TracksSubscription<Q> {
     }
 }
 
+/// Our SUBSCRIBE_NAMESPACE or SUBSCRIBE_TRACKS: events name what is under its prefix.
+/// Ended by `MoqTransportSession::unsubscribe_prefix`.
+#[must_use = "dropping it ends the subscription"]
+pub struct PrefixSubscribing<Q: DropQueue = LocalDropQueue> {
+    pub(crate) obligation: Obligation<Q>,
+}
+
+impl<Q: DropQueue> PrefixSubscribing<Q> {
+    pub fn request_id(&self) -> RequestId {
+        self.obligation.request_id()
+    }
+}
+
 /// Our FETCH, its objects read with `MoqTransportSession::recv_fetch_entry`. Ended by `cancel_fetch`, also once read to its end.
 #[must_use = "dropping it cancels the fetch"]
 pub struct Fetching<Q: DropQueue = LocalDropQueue> {

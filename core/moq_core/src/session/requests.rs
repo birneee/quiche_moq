@@ -76,6 +76,7 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
             self.events.push_back(Event::NamespaceWithdrawn { request_id, namespace });
         } else if self.prefix_subscriptions.remove(&request_id) {
             self.events.push_back(Event::PrefixSubscriptionEnded { request_id });
+        } else if self.prefix_subscribing_ended(request_id) {
         } else {
             self.cancel_request(request_id, t);
         }
@@ -99,6 +100,14 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
 
     /// Our unanswered `request_id` failed: forgets it and reports `failure`, `false` if it is none.
     pub(super) fn fail_pending_request(&mut self, request_id: RequestId, failure: RequestFailure, t: &mut impl Transport) -> bool {
+        // a failed request registered its aliases too
+        self.request_authorization.answered(request_id);
+        // a PUBLISH_NAMESPACE of a namespace subscription, not the application's
+        if let Some(announcement) = self.subscription_announcement(request_id) {
+            *announcement = None;
+            self.pending_sent_publish_namespace.remove(&request_id);
+            return true;
+        }
         if let Some(subscribe) = self.pending_subscribe.remove(&request_id) {
             self.subscription_options.remove(&request_id);
             // streams that already arrived for it won't be read
@@ -109,8 +118,9 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
             self.out_requests.remove(&request_id);
             self.remove_out_track(publish.track_alias, t);
         } else if self.fail_fetch(request_id, t) {
-        } else if !self.pending_request_updates.remove(&request_id)
-            && !self.pending_track_status.remove(&request_id)
+        } else if !self.prefix_subscribing_failed(request_id)
+            && !self.pending_request_updates.remove(&request_id)
+            && self.pending_track_status.remove(&request_id).is_none()
             && self.pending_sent_publish_namespace.remove(&request_id).is_none()
         {
             return false;
@@ -155,7 +165,8 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
                     self.reset_fetch_response(request_id, t);
                     self.cancel_request_stream(request_id, t);
                 }
-                DroppedKind::PrefixSubscription => self.end_prefix_subscription_stream(request_id, t),
+                DroppedKind::PrefixSubscription => self.end_prefix_subscription(request_id, t),
+                DroppedKind::PrefixSubscribing => self.end_prefix_subscribing(request_id, t),
             }
         }
     }
@@ -187,7 +198,17 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
                 self.send_final_response(request_id, &cm, t);
                 return;
             }
-            Unanswered::PublishNamespace { .. } | Unanswered::TrackStatus { .. } | Unanswered::SubscribeNamespace | Unanswered::SubscribeTracks => None,
+            Unanswered::SubscribeNamespace { prefix } if !self.effective_version().has_generic_replies() => {
+                let cm = moq_wire::control_message::SubscribeNamespaceErrorMessage {
+                    request_id: (self.effective_version() >= MOQ_VERSION_DRAFT_11).then_some(request_id),
+                    prefix,
+                    error_code,
+                    error_reason: moq_wire::ReasonPhrase::default(),
+                };
+                self.send_final_response(request_id, &ControlMessageEnum::SubscribeNamespaceError(cm), t);
+                return;
+            }
+            Unanswered::PublishNamespace { .. } | Unanswered::TrackStatus { .. } | Unanswered::SubscribeNamespace { .. } | Unanswered::SubscribeTracks => None,
         };
         let cm = RequestErrorMessage::new(request_id, error_code).with_track_alias(track_alias);
         self.send_final_response(request_id, &ControlMessageEnum::RequestError(cm), t);
@@ -203,14 +224,19 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
                 track_alias
             }
         };
-        let reply = SubscribeOkMessage::new(cm.request_id, track_alias, ok.largest_location, ok.max_cache_duration);
+        let reply = SubscribeOkMessage::new(cm.request_id, track_alias, ok.largest_location, ok.track_properties.clone());
+        // the order it is delivered in: the subscriber's if it asked for one
+        let reply = match cm.group_order {
+            Some(order) if self.effective_version().draft() <= 14 => reply.in_group_order(order),
+            _ => reply,
+        };
         self.send_response(cm.request_id, &ControlMessageEnum::SubscribeOk(reply), t);
         let timeouts = DeliveryTimeouts::from_millis(cm.object_delivery_timeout, cm.subgroup_delivery_timeout);
-        let max_cache_duration = ok.max_cache_duration.map(Duration::from_millis);
         let version = self.effective_version();
-        let mut track = OutTrack::new(timeouts, max_cache_duration, version);
+        let mut track = OutTrack::new(timeouts, &ok.track_properties, version);
         // validated on receipt
         track.object_filter = self.object_filter(&cm.range_filters).unwrap_or_default();
+        track.range_filters = cm.range_filters.clone();
         self.out_tracks.insert(track_alias, track);
         self.out_requests.insert(cm.request_id, track_alias);
         Publication { obligation: self.obligation(DroppedKind::Publication, cm.request_id), track_alias }
@@ -229,7 +255,7 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
         // routes its PUBLISH_DONE
         self.active_subscriptions.insert(cm.request_id, cm.track_alias);
         let filter = ok.filter.resolved(cm.largest_location, self.effective_version());
-        let options = SubscribeOptions { priority: ok.subscriber_priority, delivery_timeout: ok.object_delivery_timeout, subgroup_delivery_timeout: ok.subgroup_delivery_timeout, filter, forward: ok.forward, rendezvous_timeout: None };
+        let options = SubscribeOptions { priority: ok.subscriber_priority, group_order: None, delivery_timeout: ok.object_delivery_timeout, subgroup_delivery_timeout: ok.subgroup_delivery_timeout, filter, forward: ok.forward, rendezvous_timeout: None };
         self.subscription_options.insert(cm.request_id, options);
         Subscription { obligation: self.obligation(DroppedKind::Subscription, cm.request_id) }
     }
@@ -242,7 +268,7 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
     }
 
     pub(crate) fn accept_track_status(&mut self, request_id: RequestId, cm: TrackStatusMessage, ok: SubscribeOk, t: &mut impl Transport) {
-        let track_properties: KeyValuePairs = ok.max_cache_duration.map(|ms| KeyValuePair::Varint(moq_wire::property::MAX_CACHE_DURATION, ms)).into_iter().collect();
+        let track_properties = ok.track_properties;
         let reply = if self.effective_version().has_generic_replies() {
             ControlMessageEnum::RequestOk(RequestOkMessage::for_track_status(request_id, ok.largest_location, track_properties))
         } else {

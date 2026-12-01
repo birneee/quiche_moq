@@ -2,14 +2,13 @@
 //! the range's start, else relayed to a publisher of the track and its objects passed through.
 
 use super::*;
-use std::collections::VecDeque;
-use moq_object_cache::ObjectState;
+
+use moq_session::{FetchProgress, FetchServing};
 use quiche_moq::request::Fetch;
-use quiche_moq::wire::control_message::{FetchKind, FetchRange};
-use quiche_moq::wire::fetch::{FetchEntry, FetchObject};
-use quiche_moq::wire::object::ObjectStatus;
+use quiche_moq::wire::control_message::{FetchKind, FetchMessage, FetchRange};
+use quiche_moq::wire::fetch::FetchEntry;
 use quiche_moq::wire::GroupOrder;
-use quiche_moq::{FetchOk, FetchOptions, FetchResponse, Fetching, RequestFailure};
+use quiche_moq::{FetchOptions, FetchResponse, Fetching, RequestFailure};
 
 /// A subscriber's FETCH on `client_id`, answered across ticks by `drive_fetches`.
 pub(super) struct DownstreamFetch {
@@ -48,20 +47,7 @@ struct Relaying {
 struct CacheServing {
     response: FetchResponse,
     nt: NamespaceTrackname,
-    /// the cached objects of the range, in the fetch's order
-    pending: VecDeque<Served>,
-    /// the object whose payload is sent, and how much of it was
-    sending: Option<(Location, usize)>,
-    /// whether unknown ranges can be told: ascending, draft 16 on
-    unknown_ranges: bool,
-}
-
-/// What a FETCH served from the cache sends next.
-#[derive(Clone, Copy)]
-enum Served {
-    Object(Location),
-    /// The Objects up to this Location, inclusive, are of unknown status (draft-ietf-moq-transport-18 §11.4.4.2).
-    Unknown(Location),
+    serving: FetchServing,
 }
 
 enum Route {
@@ -73,7 +59,9 @@ enum Route {
 }
 
 /// Where `cid`'s FETCH is answered from.
-fn route(ad: &AppData, cid: ClientId, kind: &FetchKind) -> Route {
+/// - a FILL_TIMEOUT of 0 is answered from the cache, what it lacks as unknown (draft-ietf-moq-transport-19 §10.2.5)
+fn route(ad: &AppData, cid: ClientId, message: &FetchMessage) -> Route {
+    let kind = &message.kind;
     let (nt, range) = match kind {
         FetchKind::Standalone { namespace_trackname, range } => (namespace_trackname.clone(), *range),
         FetchKind::RelativeJoining { joining_request_id, .. } | FetchKind::AbsoluteJoining { joining_request_id, .. } => {
@@ -97,8 +85,9 @@ fn route(ad: &AppData, cid: ClientId, kind: &FetchKind) -> Route {
         }
     };
     let track = ad.local_tracks.get(&nt);
-    let cached_from = track.and_then(|t| t.cache.next_after(None)).map(|o| o.location());
-    if cached_from.is_some_and(|oldest| oldest <= range.start) {
+    // objects of unknown status are confirmed upstream (§10.12)
+    let no_upstream_wait = message.fill_timeout == Some(0);
+    if track.is_some_and(|t| no_upstream_wait || FetchServing::knows(&t.cache, range, t.expired_before())) {
         return Route::Cache(nt, range);
     }
     let source = track.and_then(|t| t.subscriptions.iter().find(|s| s.track_alias.is_some()).map(|s| s.client_id))
@@ -151,8 +140,13 @@ fn drive_fetch(cid: ClientId, state: FetchState, conns: &mut ConnMap<ConnAppData
 
 fn start_fetch(cid: ClientId, request: Request<Fetch>, conns: &mut ConnMap<ConnAppData>, ad: &mut AppData) -> Option<FetchState> {
     let message = request.message();
-    let (priority, group_order) = (message.subscriber_priority, message.group_order.unwrap_or(GroupOrder::Ascending));
-    match route(ad, cid, &message.kind) {
+    let priority = message.subscriber_priority;
+    let version = conn_for(conns, cid)?.0.session.version()?;
+    let group_order_of = |nt: &NamespaceTrackname| {
+        let publishers = ad.local_tracks.get(nt).map_or(GroupOrder::Ascending, |track| track.group_order(None));
+        message.answered_group_order(publishers, version)
+    };
+    match route(ad, cid, message) {
         Route::Wait => Some(FetchState::New(request)),
         Route::Reject(code) => {
             let (mut moq, _) = conn_for(conns, cid)?;
@@ -162,38 +156,27 @@ fn start_fetch(cid: ClientId, request: Request<Fetch>, conns: &mut ConnMap<ConnA
         }
         Route::Cache(nt, range) => {
             let track = &ad.local_tracks[&nt];
+            let group_order = group_order_of(&nt);
             let (mut moq, _) = conn_for(conns, cid)?;
-            // §10.12.2 and §10.13: an End Location before the start is an error
-            let Some(largest) = track.largest().filter(|&largest| largest >= range.start) else {
-                info!("conn {cid} reject fetch of {}: nothing published from {:?}", nt, range.start);
-                moq.session.reject_request(request, RequestErrorCode::InvalidRange, &mut moq.t).ok();
-                return None;
+            let (serving, ok) = match FetchServing::new(&track.cache, range, group_order, version, track.expired_before()) {
+                Ok(answer) => answer,
+                Err(refusal) => {
+                    info!("conn {cid} reject fetch of {} from {:?}: {refusal:?}", nt, range.start);
+                    moq.session.reject_request(request, refusal.code(version), &mut moq.t).ok();
+                    return None;
+                }
             };
-            let mut objects: Vec<Location> = track.cache.objects_after(None)
-                .filter(|o| range.contains(o.location()) && o.status() == ObjectStatus::Normal && o.state() != ObjectState::Canceled)
-                .map(|o| o.location())
-                .collect();
-            let count = objects.len();
-            if group_order == GroupOrder::Descending {
-                objects.sort_by_key(|l| (std::cmp::Reverse(l.group), l.object));
-            }
-            // TODO also for a descending FETCH
-            let unknown_ranges = group_order == GroupOrder::Ascending && moq.session.version().is_some_and(|v| v.draft() >= 16);
-            // §10.12: before the cache, whether objects exist is unknown
-            let gap = track.cache.next_after(None).map(|o| o.location())
-                .filter(|&oldest| unknown_ranges && oldest > range.start)
-                .and_then(Location::prev)
-                .map(Served::Unknown);
-            let pending: VecDeque<Served> = gap.into_iter().chain(objects.into_iter().map(Served::Object)).collect();
-            let ok = FetchOk { end_of_track: false, end_location: range.end_location(largest) };
             let response = moq.session.accept_request(request, ok, &mut moq.t).ok()?;
-            info!("conn {cid} fetch of {} from the cache: {count} objects", nt);
-            Some(FetchState::FromCache(CacheServing { response, nt, pending, sending: None, unknown_ranges }))
+            info!("conn {cid} fetch of {} from the cache", nt);
+            Some(FetchState::FromCache(CacheServing { response, nt, serving }))
         }
         Route::Upstream(nt, range, source) => {
+            let group_order = group_order_of(&nt);
             let (mut moq, _) = conn_for(conns, source)?;
             let kind = FetchKind::Standalone { namespace_trackname: nt.clone(), range };
-            match moq.session.fetch(kind, FetchOptions { priority, group_order }, &mut moq.t) {
+            // the budget is the upstream relay's then
+            let options = FetchOptions { priority, group_order, fill_timeout: message.fill_timeout };
+            match moq.session.fetch(kind, options, &mut moq.t) {
                 Ok(upstream) => {
                     info!("conn {cid} fetch of {} relayed to conn {source}", nt);
                     Some(FetchState::Requested { request, source, upstream })
@@ -210,64 +193,27 @@ fn start_fetch(cid: ClientId, request: Request<Fetch>, conns: &mut ConnMap<ConnA
     }
 }
 
-/// Writes cached objects to the fetch stream as far as the stream takes them.
-/// - an object still arriving is written as it arrives
-/// - evicted before it was begun: an unknown range if `pending` has them, else left out
-/// - evicted or cancelled mid-payload: the stream is reset, by dropping `response`
+/// Writes cached objects to the fetch stream as far as the stream takes them, see `moq_session::FetchServing`.
 fn serve_from_cache(
     cid: ClientId, serving: CacheServing,
     conns: &mut ConnMap<ConnAppData>, ad: &AppData,
 ) -> Option<FetchState> {
-    let CacheServing { response, nt, mut pending, mut sending, unknown_ranges } = serving;
+    let CacheServing { response, nt, mut serving } = serving;
     let (mut moq, _) = conn_for(conns, cid)?;
-    let cache = &ad.local_tracks.get(&nt)?.cache;
-    loop {
-        if let Some((loc, sent)) = sending {
-            let object = cache.find(loc).filter(|o| o.state() != ObjectState::Canceled)?;
-            if sent == object.payload_len() {
-                sending = None;
-                continue;
-            }
-            let readable = object.readable_from(sent);
-            if readable.is_empty() { break; }
-            match moq.session.send_fetch_pld(&response, readable, &mut moq.t) {
-                Ok(n) => sending = Some((loc, sent + n)),
-                Err(quiche_moq::Error::Done) => break,
-                // the subscriber cancelled
-                Err(_) => return None,
-            }
-        } else if let Some(&next) = pending.front() {
-            let (entry, object) = match next {
-                Served::Unknown(location) => (FetchEntry::EndOfRange { location, unknown: true }, None),
-                Served::Object(loc) => match cache.find(loc) {
-                    Some(object) => (FetchEntry::Object(FetchObject {
-                        location: loc,
-                        subgroup_id: (!object.datagram()).then(|| object.subgroup_id()),
-                        publisher_priority: object.publisher_priority(),
-                        properties: object.properties().clone(),
-                        payload_len: object.payload_len(),
-                    }), Some(loc)),
-                    None => {
-                        pending.pop_front();
-                        if unknown_ranges { pending.push_front(Served::Unknown(loc)); }
-                        continue;
-                    }
-                },
-            };
-            match moq.session.send_fetch_entry(&response, &entry, &mut moq.t) {
-                Ok(()) => {
-                    pending.pop_front();
-                    sending = object.map(|loc| (loc, 0));
-                }
-                Err(quiche_moq::Error::Done) => break,
-                Err(_) => return None,
-            }
-        } else {
+    let track = ad.local_tracks.get(&nt)?;
+    match serving.send(&track.cache, track.expired_before(), moq.session, &mut moq.t, &response) {
+        FetchProgress::Blocked => Some(FetchState::FromCache(CacheServing { response, nt, serving })),
+        FetchProgress::Finished => {
             moq.session.finish_fetch(response, &mut moq.t).ok();
-            return None;
+            None
+        }
+        // dropping `response` resets the stream
+        FetchProgress::Failed => None,
+        FetchProgress::UnknownStatus => {
+            moq.session.reset_fetch_as_unknown(response, &mut moq.t);
+            None
         }
     }
-    Some(FetchState::FromCache(CacheServing { response, nt, pending, sending, unknown_ranges }))
 }
 
 /// Passes `source`'s fetch stream through to the subscriber's as far as both allow.

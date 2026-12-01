@@ -5,7 +5,7 @@ use crate::error::Error::ProtocolViolation;
 use crate::Version;
 #[cfg(test)]
 use crate::{MOQ_VERSION_DRAFT_07, MOQ_VERSION_DRAFT_10, MOQ_VERSION_DRAFT_11};
-use crate::{Namespace, RequestId};
+use crate::{Namespace, NamespaceTrackname, RequestId};
 use crate::{Frame, Mode, Reader, Writer};
 pub use publish_namespace::PublishNamespaceMessage;
 pub use publish_namespace_done::PublishNamespaceDoneMessage;
@@ -21,15 +21,15 @@ pub use request_error::{Redirect, RequestErrorMessage};
 pub use subscribe_ok::SubscribeOkMessage;
 pub use crate::GroupOrder;
 pub use unsubscribe_namespace::UnsubscribeNamespaceMessage;
-pub use subscribe_namespace::{NamespaceDoneMessage, NamespaceMessage, SubscribeNamespaceMessage};
-pub use subscribe_tracks::{PublishBlockedMessage, SubscribeTracksMessage};
+pub use subscribe_namespace::{ControlStreamSubscribeNamespaceMessage, NamespaceDoneMessage, NamespaceMessage, SubscribeNamespaceErrorMessage, SubscribeNamespaceMessage, SubscribeNamespaceOkMessage, SubscribeOptions};
+pub use subscribe_tracks::{PublishBlockedMessage, SubscribeTracksMessage, SubscriptionDefaults};
 pub use unsubscribe::UnsubscribeMessage;
 pub use publish::PublishMessage;
 pub use publish_ok::PublishOkMessage;
 pub use request_update::RequestUpdateMessage;
 pub use setup::SetupMessage;
 use crate::control_message::header::ControlMessageHeader;
-pub use track_status::{TrackStatusErrorMessage, TrackStatusMessage, TrackStatusOkMessage};
+pub use track_status::{TrackStatusErrorMessage, TrackStatusMessage, TrackStatusOkMessage, TrackStatusReplyMessage};
 pub use fetch::{FetchCancelMessage, FetchErrorMessage, FetchKind, FetchMessage, FetchOkMessage, FetchRange};
 
 mod publish_namespace;
@@ -99,6 +99,9 @@ control_message_enum! {
     Namespace(NamespaceMessage),
     NamespaceDone(NamespaceDoneMessage),
     SubscribeNamespace(SubscribeNamespaceMessage),
+    ControlStreamSubscribeNamespace(ControlStreamSubscribeNamespaceMessage),
+    SubscribeNamespaceOk(SubscribeNamespaceOkMessage),
+    SubscribeNamespaceError(SubscribeNamespaceErrorMessage),
     SubscribeTracks(SubscribeTracksMessage),
     PublishBlocked(PublishBlockedMessage),
     Subscribe(SubscribeMessage),
@@ -118,6 +121,7 @@ control_message_enum! {
     TrackStatus(TrackStatusMessage),
     TrackStatusOk(TrackStatusOkMessage),
     TrackStatusError(TrackStatusErrorMessage),
+    TrackStatusReply(TrackStatusReplyMessage),
     Fetch(FetchMessage),
     FetchOk(FetchOkMessage),
     FetchError(FetchErrorMessage),
@@ -134,6 +138,8 @@ pub enum RequestRef<'a> {
     Id(RequestId),
     /// the namespace of a PUBLISH_NAMESPACE, before draft 11 and for PUBLISH_NAMESPACE_DONE before draft 16
     Namespace(&'a Namespace),
+    /// the track of a TRACK_STATUS_REQUEST, before draft 11
+    Track(&'a NamespaceTrackname),
     /// the request's stream, draft 17 on
     Stream,
 }
@@ -155,9 +161,47 @@ impl ControlMessageEnum {
             RequestUpdate(m) => by_id(m.existing_request_id),
             TrackStatusOk(m) => by_id(m.request_id),
             TrackStatusError(m) => by_id(m.request_id),
+            TrackStatusReply(m) => m.namespace_trackname.as_ref().map_or_else(|| by_id(m.request_id), RequestRef::Track),
             FetchOk(m) => by_id(m.request_id),
             FetchError(m) => by_id(m.request_id),
             FetchCancel(m) => by_id(m.request_id),
+            _ => return None,
+        })
+    }
+
+    /// Its AUTHORIZATION TOKEN parameters or Setup Options, none for other messages.
+    pub fn authorization_tokens(&self) -> &[crate::AuthorizationToken] {
+        use ControlMessageEnum::*;
+        match self {
+            Subscribe(m) => &m.authorization_tokens,
+            Publish(m) => &m.authorization_tokens,
+            PublishNamespace(m) => &m.authorization_tokens,
+            TrackStatus(m) => &m.authorization_tokens,
+            Fetch(m) => &m.authorization_tokens,
+            RequestUpdate(m) => &m.authorization_tokens,
+            SubscribeNamespace(m) => &m.authorization_tokens,
+            ControlStreamSubscribeNamespace(m) => &m.authorization_tokens,
+            SubscribeTracks(m) => &m.authorization_tokens,
+            ClientSetup(m) => &m.options.authorization_tokens,
+            ServerSetup(m) => &m.options.authorization_tokens,
+            Setup(m) => &m.options.authorization_tokens,
+            _ => &[],
+        }
+    }
+
+    /// The AUTHORIZATION TOKEN parameters of a request or its update, `None` for other messages.
+    pub fn request_authorization_tokens_mut(&mut self) -> Option<&mut Vec<crate::AuthorizationToken>> {
+        use ControlMessageEnum::*;
+        Some(match self {
+            Subscribe(m) => &mut m.authorization_tokens,
+            Publish(m) => &mut m.authorization_tokens,
+            PublishNamespace(m) => &mut m.authorization_tokens,
+            TrackStatus(m) => &mut m.authorization_tokens,
+            Fetch(m) => &mut m.authorization_tokens,
+            RequestUpdate(m) => &mut m.authorization_tokens,
+            SubscribeNamespace(m) => &mut m.authorization_tokens,
+            ControlStreamSubscribeNamespace(m) => &mut m.authorization_tokens,
+            SubscribeTracks(m) => &mut m.authorization_tokens,
             _ => return None,
         })
     }
@@ -181,6 +225,7 @@ impl ControlMessageEnum {
             RequestUpdate(m) => m.existing_request_id = request_id,
             TrackStatusOk(m) => m.request_id = request_id,
             TrackStatusError(m) => m.request_id = request_id,
+            TrackStatusReply(m) => m.request_id = request_id,
             FetchOk(m) => m.request_id = request_id,
             FetchError(m) => m.request_id = request_id,
             FetchCancel(m) => m.request_id = request_id,
@@ -292,14 +337,13 @@ mod tests {
         assert!(matches!(decoded, Err(crate::Error::ProtocolViolation(_))), "{decoded:?}");
     }
 
-    /// Valid messages we don't implement, not the peer's fault.
-    #[rstest]
-    #[case(crate::UNSUBSCRIBE_NAMESPACE_MESSAGE_ID, MOQ_VERSION_DRAFT_16)]
-    fn unsupported_message_is_reported(#[case] ty: u64, #[case] version: crate::Version) {
+    /// Drafts 16 and 17 end a namespace subscription with its stream.
+    #[test]
+    fn unsubscribe_namespace_is_unknown_from_draft_16() {
         // type, u16 length, body
-        let bytes = [ty as u8, 0, 1, 0];
-        let decoded = ControlMessageEnum::from_bytes(&mut version.reader(&bytes), version);
-        assert!(matches!(decoded, Err(crate::Error::Unsupported(_))), "{decoded:?}");
+        let bytes = [crate::UNSUBSCRIBE_NAMESPACE_MESSAGE_ID as u8, 0, 1, 0];
+        let decoded = ControlMessageEnum::from_bytes(&mut MOQ_VERSION_DRAFT_16.reader(&bytes), MOQ_VERSION_DRAFT_16);
+        assert!(matches!(decoded, Err(crate::Error::UnknownMessage(_))), "{decoded:?}");
     }
 
     use crate::control_message::subscribe::LocationFilter;
@@ -375,7 +419,7 @@ mod tests {
             filter: LocationFilter::LargestObject,
             ..SubscribeMessage::new(RequestId(5), "namespace--track".parse().unwrap())
         };
-        let som = SubscribeOkMessage::new(sm.request_id, sm.track_alias.unwrap(), None, None);
+        let som = SubscribeOkMessage::new(sm.request_id, sm.track_alias.unwrap(), None, crate::KeyValuePairs::new());
         let mut b = vec![];
         som.to_bytes(&mut MOQ_VERSION_DRAFT_07.writer(&mut b), MOQ_VERSION_DRAFT_07).unwrap();
         let len = b.len();
@@ -431,7 +475,7 @@ mod tests {
             ..SubscribeMessage::new(RequestId(3), "namespace--track".parse().unwrap())
         };
         let largest = Some(Location { group: 1, object: 42 });
-        let som = SubscribeOkMessage::new(sm.request_id, TrackAlias(99), largest, None);
+        let som = SubscribeOkMessage::new(sm.request_id, TrackAlias(99), largest, crate::KeyValuePairs::new());
         let mut b = vec![];
         som.to_bytes(&mut MOQ_VERSION_DRAFT_16.writer(&mut b), MOQ_VERSION_DRAFT_16).unwrap();
         let len = b.len();

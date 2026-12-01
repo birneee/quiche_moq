@@ -22,20 +22,20 @@ mod padding_stream;
 mod pending_subscribe;
 pub mod request;
 pub mod session;
-pub mod time;
+pub use moq_wire::time;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_utils;
 pub mod transport;
 
 pub use config::{Config, VersionNegotiation};
 pub use error::{Error, Result};
-pub use handles::{Announcement, FetchResponse, Fetching, NamespaceSubscription, Publication, Subscription, TracksSubscription};
+pub use handles::{Announcement, FetchResponse, Fetching, NamespaceSubscription, PrefixSubscribing, Publication, Subscription, TracksSubscription};
 pub use request::{DropQueue, Dropped, FetchOk, IncomingRequest, LocalDropQueue, PublishOk, Request, RequestKind, SubscribeOk};
 #[cfg(feature = "std")]
 pub use request::SharedDropQueue;
 pub use time::Timestamp;
-pub use session::{Event, FetchOptions, MoqTransportSession, RequestFailure, OutgoingDatagram, OutgoingObject, RecvObjHdr, SessionStats, SubscribeOptions};
+pub use session::{Event, FetchOptions, MoqTransportSession, RequestFailure, OutgoingDatagram, OutgoingObject, PublishOptions, RecvObjHdr, SessionStats, SubscribeOptions};
 pub use moq_wire::LocationFilter;
-pub use transport::{StreamError, Transport};
+pub use transport::{StreamError, StreamIds, Transport};
 pub use moq_wire as wire;
 

@@ -5,7 +5,7 @@ use crate::range_filter::RangeFilters;
 use crate::control_message::{decode_request_id, encode_request_id, required, ControlMessage};
 use crate::error::Error;
 use crate::message_parameters::{MessageParams, Param};
-use crate::{Frame, Location, Reader, RequestId, Version, Writer, REQUEST_UPDATE_MESSAGE_ID};
+use crate::{AuthorizationToken, Frame, Location, NamespaceTuple, Reader, RequestId, Version, Writer, REQUEST_UPDATE_MESSAGE_ID};
 
 /// REQUEST_UPDATE (draft-ietf-moq-transport-19 §10.9), SUBSCRIBE_UPDATE before draft 15.
 /// From draft 15 every `None` stays as it is, before the update names the whole subscription: priority,
@@ -26,6 +26,10 @@ pub struct RequestUpdateMessage {
     pub subgroup_delivery_timeout: Option<u64>,
     pub new_group_request: Option<u64>,
     pub range_filters: RangeFilters,
+    /// TRACK_NAMESPACE_PREFIX (§10.2.19), draft 18 on: the new prefix of a SUBSCRIBE_NAMESPACE or SUBSCRIBE_TRACKS
+    pub track_namespace_prefix: Option<NamespaceTuple>,
+    /// AUTHORIZATION TOKEN parameters, for the application to authorize the request
+    pub authorization_tokens: Vec<AuthorizationToken>,
 }
 
 impl RequestUpdateMessage {
@@ -41,6 +45,8 @@ impl RequestUpdateMessage {
             subgroup_delivery_timeout: None,
             new_group_request: None,
             range_filters: RangeFilters::default(),
+            track_namespace_prefix: None,
+            authorization_tokens: Vec::new(),
         }
     }
 
@@ -103,6 +109,7 @@ impl ControlMessage for RequestUpdateMessage {
         if let Some(ms) = self.object_delivery_timeout && Param::ObjectDeliveryTimeout.ty(version).is_some() {
             params.put_varint(Param::ObjectDeliveryTimeout, ms);
         }
+        AuthorizationToken::put(&self.authorization_tokens, &mut params, version)?;
         if !version.request_update_has_parameters() {
             self.encode_subscribe_update(b, version)?;
             return params.to_bytes(b, version);
@@ -127,6 +134,12 @@ impl ControlMessage for RequestUpdateMessage {
             }
         }
         self.range_filters.put(&mut params);
+        if let Some(prefix) = &self.track_namespace_prefix {
+            if Param::TrackNamespacePrefix.ty(version).is_none() {
+                return Err(Error::Unencodable("TRACK_NAMESPACE_PREFIX before draft 18"));
+            }
+            params.put_namespace(Param::TrackNamespacePrefix, prefix.clone());
+        }
         params.to_bytes(b, version)
     }
 
@@ -135,7 +148,7 @@ impl ControlMessage for RequestUpdateMessage {
             let mut message = Self::decode_subscribe_update(b, version)?;
             let mut params = MessageParams::from_bytes(b, version)?;
             message.object_delivery_timeout = params.take_varint(Param::ObjectDeliveryTimeout);
-            params.take_all_bytes(Param::AuthorizationToken);
+            message.authorization_tokens = AuthorizationToken::take(&mut params, version)?;
             params.finish(version)?;
             return Ok(message);
         }
@@ -145,7 +158,7 @@ impl ControlMessage for RequestUpdateMessage {
             false => RequestId(b.varint()?),
         };
         let mut params = MessageParams::from_bytes(b, version)?;
-        let message = Self {
+        let mut message = Self {
             subscriber_priority: params.take_u8(Param::SubscriberPriority),
             forward: params.take_forward()?,
             filter: params.take_bytes(Param::LocationFilter).map(|bytes| from_slice(&bytes, version)).transpose()?,
@@ -153,12 +166,10 @@ impl ControlMessage for RequestUpdateMessage {
             subgroup_delivery_timeout: params.take_varint(Param::SubgroupDeliveryTimeout),
             new_group_request: params.take_varint(Param::NewGroupRequest),
             range_filters: RangeFilters::take(&mut params),
+            track_namespace_prefix: params.take_namespace(Param::TrackNamespacePrefix),
             ..Self::new(Some(request_id), existing_request_id)
         };
-        // TODO a new prefix for a SUBSCRIBE_NAMESPACE or SUBSCRIBE_TRACKS (§10.2.19), implement when needed
-        params.ignore(&[Param::TrackNamespacePrefix]);
-        // TODO authorization, until then tokens are ignored
-        params.take_all_bytes(Param::AuthorizationToken);
+        message.authorization_tokens = AuthorizationToken::take(&mut params, version)?;
         params.finish(version)?;
         Ok(message)
     }
@@ -184,6 +195,19 @@ mod tests {
         assert_eq!(decoded.forward, Some(false));
         assert_eq!(decoded.filter, update.filter);
         assert_eq!(decoded.object_delivery_timeout, Some(500));
+    }
+
+    /// draft-ietf-moq-transport-18 §10.2.14: TRACK_NAMESPACE_PREFIX (0x34), unencodable before.
+    #[test]
+    fn track_namespace_prefix_from_draft_18() {
+        let prefix = NamespaceTuple::new(vec![b"a".to_vec()]).unwrap();
+        let update = RequestUpdateMessage { track_namespace_prefix: Some(prefix.clone()), ..RequestUpdateMessage::new(Some(RequestId(2)), RequestId(0)) };
+        let version = crate::MOQ_VERSION_DRAFT_18;
+        // type, length, request id, 1 parameter: type 0x34 (delta from 0), namespace of one field "a"
+        let bytes = to_vec(&update, version).unwrap();
+        assert_eq!(bytes, [0x02, 0, 6, 2, 1, 0x34, 1, 1, b'a']);
+        assert_eq!(from_slice::<RequestUpdateMessage>(&bytes, version).unwrap().track_namespace_prefix, Some(prefix));
+        assert!(matches!(to_vec(&update, crate::MOQ_VERSION_DRAFT_17), Err(Error::Unencodable(_))));
     }
 
     /// draft-ietf-moq-transport-17 §9.10, 18 §10.9: the request's stream names the updated request, draft 17 adds a Required Request ID Delta.

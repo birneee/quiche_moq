@@ -1,0 +1,21 @@
+[package]
+name = "moq_clock"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+description = "The clock track every transport's examples and tests run"
+readme = "README.md"
+repository.workspace = true
+publish = false
+
+[dependencies]
+chrono = { workspace = true }
+futures = { workspace = true }
+log = { workspace = true }
+moq_core = { workspace = true }
+moq_core_async = { workspace = true }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+rcgen = { workspace = true }
+rustls-pki-types = { workspace = true }
+sha2 = { workspace = true }

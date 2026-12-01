@@ -14,6 +14,10 @@ pub enum ObjectStatus {
     EndOfGroup,
     /// No Objects from this one on in the Track.
     EndOfTrack,
+    /// Not published and never will be, until draft 15: later a gap says so.
+    DoesNotExist,
+    /// No Objects from this one on in its Subgroup, draft 7 only.
+    EndOfSubgroup,
 }
 
 impl ObjectStatus {
@@ -24,17 +28,22 @@ impl ObjectStatus {
             (0x3, _) => Ok(Self::EndOfGroup),
             // End of Track and Group before draft 11
             (0x4, _) | (0x5, 8..=10) => Ok(Self::EndOfTrack),
-            // TODO Object Does Not Exist of drafts 7 to 15 and End of Subgroup of draft 7, implement when needed
-            (0x1, ..=15) | (0x5, 7) => Err(Error::Unsupported(format!("Object Status {value:#x} in draft {}", version.draft()))),
+            (0x1, ..=15) => Ok(Self::DoesNotExist),
+            (0x5, 7) => Ok(Self::EndOfSubgroup),
             _ => Err(Error::ProtocolViolation(format!("Object Status {value:#x}"))),
         }
     }
 
-    pub fn encode(self) -> u64 {
-        match self {
-            Self::Normal => 0x0,
-            Self::EndOfGroup => 0x3,
-            Self::EndOfTrack => 0x4,
+    /// Its value in `version`, which may not have it.
+    pub fn encode(self, version: Version) -> Result<u64> {
+        match (self, version.draft()) {
+            (Self::Normal, _) => Ok(0x0),
+            (Self::EndOfGroup, _) => Ok(0x3),
+            (Self::EndOfTrack, _) => Ok(0x4),
+            (Self::DoesNotExist, ..=15) => Ok(0x1),
+            (Self::EndOfSubgroup, 7) => Ok(0x5),
+            (Self::DoesNotExist, _) => Err(Error::Unencodable("Object Does Not Exist from draft 16, where a gap says so")),
+            (Self::EndOfSubgroup, _) => Err(Error::Unencodable("End of Subgroup after draft 7")),
         }
     }
 }
@@ -134,7 +143,7 @@ impl ObjectHeader {
         }
         b.varint(self.payload_len as u64)?;
         if self.payload_len == 0 {
-            b.varint(self.status.encode())?;
+            b.varint(self.status.encode(version)?)?;
         }
         Ok(())
     }
@@ -177,5 +186,28 @@ fn field_from_id(id: u64, previous: Option<u64>, version: Version) -> Result<u64
         Some(previous) if version.draft() >= 14 => id.checked_sub(previous).and_then(|delta| delta.checked_sub(1))
             .ok_or(Error::Unencodable("an Object ID not above the previous one on its stream")),
         _ => Ok(id),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// draft-ietf-moq-transport-15 §10.2.1.1, draft-ietf-moq-transport-07 §7.1.1
+    #[rstest::rstest]
+    #[case(0x1, 7, Some(ObjectStatus::DoesNotExist))]
+    #[case(0x1, 15, Some(ObjectStatus::DoesNotExist))]
+    #[case(0x1, 16, None)]
+    #[case(0x5, 7, Some(ObjectStatus::EndOfSubgroup))]
+    #[case(0x5, 10, Some(ObjectStatus::EndOfTrack))]
+    #[case(0x5, 11, None)]
+    fn statuses_of_earlier_drafts(#[case] value: u64, #[case] draft: u8, #[case] status: Option<ObjectStatus>) {
+        let version = Version::from_draft(draft).unwrap();
+        assert_eq!(ObjectStatus::decode(value, version).ok(), status);
+        let latest = Version::from_draft(19).unwrap();
+        if let Some(status @ (ObjectStatus::DoesNotExist | ObjectStatus::EndOfSubgroup)) = status {
+            assert_eq!(status.encode(version).unwrap(), value);
+            assert!(matches!(status.encode(latest), Err(Error::Unencodable(_))));
+        }
     }
 }

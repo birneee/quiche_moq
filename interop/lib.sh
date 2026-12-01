@@ -2,7 +2,7 @@
 # with TEST_NAME, TEST_NUM and TEST_START set.
 #
 # A test runs `moq` processes and judges them by their qlog, which is written only when a process exits;
-# `moq`'s stderr is live, so log lines of moq_cli/src/node/ end waits early ("connected to", "accepted
+# `moq`'s stderr is live, so log lines of apps/moq_cli/src/node/ end waits early ("connected to", "accepted
 # subscribe", "subscribe rejected", "withdrew namespace").
 
 now_ms() { date +%s%3N; }
@@ -87,7 +87,7 @@ result() {
     [ -n "$f" ] || continue
     role=$(basename "$dir")
     [ "$dir" = "$WORKDIR/$TEST_NAME" ] && role=
-    # qlog files are named client-<scid>.sqlog (moq_cli/src/node/setup.rs, `setup_qlog`)
+    # qlog files are named client-<scid>.sqlog (apps/moq_cli/src/node/setup.rs, `setup_qlog`)
     lines+=("${role:+${role}_}connection_id: $(basename "$f" .sqlog | sed 's/^client-//')")
     # the client's log as TAP comments, for a failure in the runner
     [ "$rc" != 0 ] && [ "$VERBOSE" = 1 ] && sed 's/^/# /' "$dir/stderr.log" >&2

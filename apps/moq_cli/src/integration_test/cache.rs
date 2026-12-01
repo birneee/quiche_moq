@@ -13,8 +13,7 @@ fn oversized_object_rejected() {
 
     let pub_args = Args {
         listen: Some(port.into()),
-        cache_max_obj: 16,
-        cache_avg_obj: 16,
+        cache: crate::args::CacheArgs { max_obj: 16, avg_obj: 16, reserve: 64, ..Default::default() },
         publish: vec![pub_passive_arg(&track), announce_ns(&track)],
         r#in: vec![in_arg(pub_r, &track, b'\n')],
         ..Default::default()

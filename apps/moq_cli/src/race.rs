@@ -68,7 +68,7 @@ pub(crate) fn trigger_race(nt: &NamespaceTrackname, track: &mut LocalTrack, conn
 fn race_start(track: &LocalTrack) -> Location {
     let leader_partial = track.subscriptions.iter()
         .filter(|s| s.race)
-        .flat_map(|s| s.in_progress.iter().map(|&(loc, _)| loc))
+        .flat_map(|s| s.intake.in_progress.iter().map(|&(loc, _)| loc))
         .min();
     leader_partial.or_else(|| track.next_location()).unwrap_or(Location { group: 0, object: 0 })
 }
@@ -189,7 +189,7 @@ pub(crate) fn demote_race_participant(track: &mut LocalTrack, cid: ClientId, con
     }
     let Some(idx) = track.subscriptions.iter().position(|s| s.client_id == cid && !s.race) else { return };
     let sub = track.subscriptions.remove(idx);
-    for &(loc, _) in &sub.in_progress {
+    for &(loc, _) in &sub.intake.in_progress {
         cancel_abandoned(&mut track.cache, &track.subscriptions, &mut track.stats, loc);
     }
     // never subscribed, or unreachable: nothing to keep established
@@ -385,7 +385,7 @@ fn switch_to_forwarding(track: &mut LocalTrack, cid: ClientId, conns: &mut ConnM
 mod tests {
     use super::*;
     use crate::local_track::RaceState;
-    use moq_object_cache::{NewObject, ObjectCache, ObjectState};
+    use moq_object_cache::{NewObject, ObjectState};
 
     fn race_state(mode: RaceMode, active: Option<ActiveRace>) -> RaceState {
         RaceState { active, mode, ..RaceState::default() }
@@ -395,11 +395,11 @@ mod tests {
     /// in-order readers until it is evicted.
     #[test]
     fn demoted_participant_cancels_partial_objects() {
-        let mut track = LocalTrack::new(8, 64, 16, None);
+        let mut track = LocalTrack::new(crate::args::CacheArgs { depth: 8, max_obj: 64, avg_obj: 16, reserve: 0 }, None);
         let loc = Location { group: 0, object: 0 };
-        track.cache.begin(NewObject::new(loc, 4)).unwrap();
+        track.cache.begin(NewObject::new(loc, 4, Default::default())).unwrap();
         let mut loser = TrackSubscription::new(1, false, SubscribeOptions::default());
-        loser.in_progress.push((loc, 4));
+        loser.intake.in_progress.push((loc, 4));
         track.subscriptions.push(loser);
 
         demote_race_participant(&mut track, 1, &mut ConnMap::new());
@@ -413,7 +413,7 @@ mod tests {
     #[test]
     fn probe_race_never_settles_on_unreachable_forwarder() {
         let nt: NamespaceTrackname = "ns--track".parse().unwrap();
-        let mut track = LocalTrack::new(8, 64, 16, None);
+        let mut track = LocalTrack::new(crate::args::CacheArgs { depth: 8, max_obj: 64, avg_obj: 16, reserve: 0 }, None);
         let mut leader = TrackSubscription::new(1, false, SubscribeOptions::default());
         leader.race = true;
         track.subscriptions.push(leader);
@@ -436,7 +436,7 @@ mod tests {
     #[test]
     fn settle_keeps_leader_when_winner_cannot_forward() {
         let nt: NamespaceTrackname = "ns--track".parse().unwrap();
-        let mut track = LocalTrack::new(8, 64, 16, None);
+        let mut track = LocalTrack::new(crate::args::CacheArgs { depth: 8, max_obj: 64, avg_obj: 16, reserve: 0 }, None);
         let mut leader = TrackSubscription::new(1, false, SubscribeOptions::default());
         leader.race = true;
         leader.request_id = Some(RequestId(0));
@@ -462,14 +462,14 @@ mod tests {
     /// older stalled one from another source.
     #[test]
     fn race_starts_at_the_leaders_first_partial_object() {
-        let mut track = LocalTrack::new(8, 64, 16, None);
+        let mut track = LocalTrack::new(crate::args::CacheArgs { depth: 8, max_obj: 64, avg_obj: 16, reserve: 0 }, None);
         let loc = |object| Location { group: 0, object };
         for object in 0..3 {
-            track.cache.begin(NewObject::new(loc(object), 4)).unwrap();
+            track.cache.begin(NewObject::new(loc(object), 4, Default::default())).unwrap();
         }
         let mut leader = TrackSubscription::new(1, false, SubscribeOptions::default());
         leader.race = true;
-        leader.in_progress = vec![(loc(2), 4), (loc(1), 4)];
+        leader.intake.in_progress = vec![(loc(2), 4), (loc(1), 4)];
         track.subscriptions.push(leader);
         assert_eq!(race_start(&track), loc(1));
 
@@ -490,7 +490,7 @@ mod tests {
     #[test]
     fn data_race_times_out() {
         let nt: NamespaceTrackname = "ns--track".parse().unwrap();
-        let mut track = LocalTrack::new(8, 64, 16, None);
+        let mut track = LocalTrack::new(crate::args::CacheArgs { depth: 8, max_obj: 64, avg_obj: 16, reserve: 0 }, None);
         let active = |deadline| ActiveRace {
             target: Location { group: 0, object: 0 },
             participants: HashMap::new(),

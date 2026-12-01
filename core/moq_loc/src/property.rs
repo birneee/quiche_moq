@@ -40,9 +40,39 @@ pub struct Timescale(pub u64);
 pub struct VideoFrameMarking(pub Vec<u8>);
 
 impl VideoFrameMarking {
+    /// The marking of a layer of a scalable frame: `start`/`end` its first/last layer, `independent` a keyframe.
+    pub fn new(start: bool, end: bool, independent: bool, temporal_id: u8, layer_id: u8) -> Self {
+        let flags = u8::from(start) << 7 | u8::from(end) << 6 | u8::from(independent) << 5;
+        Self(vec![flags | temporal_id & 0x07, layer_id])
+    }
+
+    fn flag(&self, bit: u8) -> bool {
+        self.0.first().is_some_and(|b0| b0 & bit != 0)
+    }
+
+    /// Start of frame (S): the first layer of a frame.
+    pub fn is_start(&self) -> bool {
+        self.flag(0x80)
+    }
+
+    /// End of frame (E): the last layer of a frame.
+    pub fn is_end(&self) -> bool {
+        self.flag(0x40)
+    }
+
     /// Independent frame (I) flag from byte 0 — set on keyframes.
     pub fn is_independent(&self) -> bool {
-        self.0.first().is_some_and(|b0| b0 & 0x20 != 0)
+        self.flag(0x20)
+    }
+
+    /// Temporal layer (TID).
+    pub fn temporal_id(&self) -> u8 {
+        self.0.first().map_or(0, |b0| b0 & 0x07)
+    }
+
+    /// Spatial or quality layer (LID), 0 without one.
+    pub fn layer_id(&self) -> u8 {
+        self.0.get(1).copied().unwrap_or(0)
     }
 }
 
@@ -310,5 +340,18 @@ mod tests {
         assert_eq!(decoded.timestamp(), Some(Timestamp(42_000)));
         assert_eq!(decoded.timescale(), Some(Timescale(1_000_000)));
         assert_eq!(decoded.video_config().unwrap().0, &[0xAB, 0xCD]);
+    }
+}
+
+#[cfg(test)]
+mod frame_marking_tests {
+    use super::VideoFrameMarking;
+
+    #[test]
+    fn fields_round_trip() {
+        let marking = VideoFrameMarking::new(false, true, true, 2, 1);
+        assert_eq!(marking.0, [0x62, 1]);
+        let fields = (marking.is_start(), marking.is_end(), marking.is_independent(), marking.temporal_id(), marking.layer_id());
+        assert_eq!(fields, (false, true, true, 2, 1));
     }
 }

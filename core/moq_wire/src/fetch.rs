@@ -1,5 +1,6 @@
 //! The stream answering a FETCH (draft-ietf-moq-transport-19 §11.4.4): FETCH_HEADER, then objects whose
-//! fields the Serialization Flags elide by the prior object. Implemented from draft 15.
+//! fields the Serialization Flags elide by the prior object, from draft 15. Before, each object names all
+//! its fields, see `before_draft_15`.
 
 use crate::prelude::*;
 use crate::error::{Error, Result};
@@ -41,6 +42,8 @@ pub struct FetchObject {
     pub publisher_priority: u8,
     pub properties: KeyValuePairs,
     pub payload_len: usize,
+    /// Other than Normal only in draft 15, on an Object without payload (draft-ietf-moq-transport-15 §10.4.4).
+    pub status: ObjectStatus,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -63,13 +66,6 @@ impl FetchStream {
     /// The stream of a FETCH answered in `group_order`, which deltas of Group IDs follow from draft 18.
     pub fn new(version: Version, group_order: GroupOrder) -> Self {
         Self { version, descending: group_order == GroupOrder::Descending, prior: None }
-    }
-
-    fn supported(&self) -> Result<()> {
-        match self.version.draft() {
-            ..=14 => Err(Error::Unsupported(format!("fetch streams of draft {}", self.version.draft()))),
-            _ => Ok(()),
-        }
     }
 
     pub fn encode_header(w: &mut Writer, request_id: RequestId) -> Result<()> {
@@ -115,8 +111,10 @@ impl FetchStream {
     }
 
     fn encode_entry(&mut self, w: &mut Writer, entry: &FetchEntry) -> Result<()> {
-        self.supported()?;
         let draft = self.version.draft();
+        if draft < 15 {
+            return before_draft_15::encode(w, entry, self.version);
+        }
         let (location, mut flags) = match entry {
             FetchEntry::EndOfRange { .. } if draft < 16 => return Err(Error::Unsupported("End of Range before draft 16".into())),
             FetchEntry::EndOfRange { location, unknown } => (*location, if *unknown { flag::END_OF_UNKNOWN_RANGE } else { flag::END_OF_NON_EXISTENT_RANGE }),
@@ -134,6 +132,9 @@ impl FetchStream {
             self.prior = Some(Prior { location, ..self.prior.unwrap_or(Prior { location, subgroup_id: None, priority: None }) });
             return Ok(());
         };
+        if object.status != ObjectStatus::Normal && (draft != 15 || object.payload_len != 0) {
+            return Err(Error::Unencodable("an Object Status in a fetch stream"));
+        }
         let prior_subgroup = self.prior.and_then(|prior| prior.subgroup_id);
         flags |= match object.subgroup_id {
             None if draft < 16 => return Err(Error::Unsupported("datagram objects in fetch streams before draft 16".into())),
@@ -173,7 +174,7 @@ impl FetchStream {
         }
         w.varint(object.payload_len as u64)?;
         if draft == 15 && object.payload_len == 0 {
-            w.varint(ObjectStatus::Normal.encode())?;
+            w.varint(object.status.encode(self.version)?)?;
         }
         self.prior = Some(Prior { location, subgroup_id: Some(object.subgroup_id), priority: Some(object.publisher_priority) });
         Ok(())
@@ -197,8 +198,10 @@ impl FetchStream {
 
     /// The next entry, `Error::Incomplete` until all of it arrived, leaving the codec as it was then.
     pub fn decode<M: Mode>(&mut self, r: &mut Reader<'_, M>) -> Result<FetchEntry> {
-        self.supported()?;
         let draft = self.version.draft();
+        if draft < 15 {
+            return before_draft_15::decode(r, self.version);
+        }
         let flags = if draft == 15 { u64::from(r.u8()?) } else { r.varint()? };
         let violation = |what: &str| Error::ProtocolViolation(format!("fetch stream {what}"));
         let end_of_range = match flags {
@@ -246,23 +249,68 @@ impl FetchStream {
             }
         };
         let payload_len = usize::try_from(r.varint()?).map_err(|_| violation("payload length beyond the address space"))?;
-        if draft == 15 && payload_len == 0 {
-            // TODO carry the Object Status, until then such an object reads as empty
-            ObjectStatus::decode(r.varint()?, self.version)?;
-        }
+        let status = if draft == 15 && payload_len == 0 { ObjectStatus::decode(r.varint()?, self.version)? } else { ObjectStatus::Normal };
         self.prior = Some(Prior { location, subgroup_id: Some(subgroup_id), priority: Some(publisher_priority) });
-        Ok(FetchEntry::Object(FetchObject { location, subgroup_id, publisher_priority, properties, payload_len }))
+        Ok(FetchEntry::Object(FetchObject { location, subgroup_id, publisher_priority, properties, payload_len, status }))
+    }
+}
+
+/// Drafts 7 to 14 (e.g. draft-ietf-moq-transport-14 §10.4.4): Group ID, Subgroup ID, Object ID, Publisher
+/// Priority, the properties (none in draft 7, counted in draft 8, by length from draft 9), the payload length,
+/// and the Object Status of an object without payload. An object of a datagram track names its Object ID as
+/// Subgroup ID, which can't be told from a subgroup's.
+mod before_draft_15 {
+    use super::*;
+
+    pub(super) fn encode(w: &mut Writer, entry: &FetchEntry, version: Version) -> Result<()> {
+        let FetchEntry::Object(object) = entry else { return Err(Error::Unsupported("End of Range before draft 16".into())) };
+        let draft = version.draft();
+        w.varint(object.location.group)?;
+        w.varint(object.subgroup_id.unwrap_or(object.location.object))?;
+        w.varint(object.location.object)?;
+        w.u8(object.publisher_priority);
+        match draft {
+            7 if !object.properties.is_empty() => return Err(Error::Unsupported("object properties before draft 8".into())),
+            7 => {}
+            8 => object.properties.encode_counted(w, version)?,
+            _ => w.with_varint_length(|w| object.properties.encode_uncounted(w, version))?,
+        }
+        w.varint(object.payload_len as u64)?;
+        if object.payload_len == 0 {
+            w.varint(object.status.encode(version)?)?;
+        } else if object.status != ObjectStatus::Normal {
+            return Err(Error::Unencodable("an Object Status on an object with payload"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn decode<M: Mode>(r: &mut Reader<'_, M>, version: Version) -> Result<FetchEntry> {
+        let group = r.varint()?;
+        let subgroup_id = r.varint()?;
+        let object = r.varint()?;
+        let publisher_priority = r.u8()?;
+        let properties = match version.draft() {
+            7 => KeyValuePairs::new(),
+            8 => KeyValuePairs::decode_counted(r, version)?,
+            _ => {
+                let len = r.varint()?;
+                KeyValuePairs::decode_to_end(&mut r.frame(len)?, version)?
+            }
+        };
+        let payload_len = usize::try_from(r.varint()?).map_err(|_| Error::ProtocolViolation("fetch stream payload length beyond the address space".into()))?;
+        let status = if payload_len == 0 { ObjectStatus::decode(r.varint()?, version)? } else { ObjectStatus::Normal };
+        Ok(FetchEntry::Object(FetchObject { location: Location { group, object }, subgroup_id: Some(subgroup_id), publisher_priority, properties, payload_len, status }))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{KeyValuePair, VarintKey, MOQ_VERSION_DRAFT_15, MOQ_VERSION_DRAFT_16, MOQ_VERSION_DRAFT_19};
+    use crate::{KeyValuePair, VarintKey, MOQ_VERSION_DRAFT_14, MOQ_VERSION_DRAFT_15, MOQ_VERSION_DRAFT_16, MOQ_VERSION_DRAFT_19};
     use rstest::rstest;
 
     fn object(group: u64, object: u64, subgroup_id: u64) -> FetchEntry {
-        FetchEntry::Object(FetchObject { location: Location { group, object }, subgroup_id: Some(subgroup_id), publisher_priority: 7, properties: KeyValuePairs::new(), payload_len: 3 })
+        FetchEntry::Object(FetchObject { location: Location { group, object }, subgroup_id: Some(subgroup_id), publisher_priority: 7, properties: KeyValuePairs::new(), payload_len: 3, status: ObjectStatus::Normal })
     }
 
     fn round_trip(version: Version, order: GroupOrder, entries: &[FetchEntry]) -> Vec<u8> {
@@ -278,6 +326,36 @@ mod tests {
         }
         assert!(r.is_empty());
         bytes
+    }
+
+    /// Each object names all its fields (e.g. draft-ietf-moq-transport-14 §10.4.4).
+    #[rstest]
+    fn objects_round_trip_before_draft_15(#[values(7, 8, 10, 14)] draft: u8) {
+        let version = Version::from_draft(draft).unwrap();
+        let mut with_properties = match object(5, 4, 1) { FetchEntry::Object(o) => o, _ => unreachable!() };
+        if draft >= 8 {
+            with_properties.properties = [KeyValuePair::Varint(VarintKey::new(0x0A), 1)].into_iter().collect();
+        }
+        let end_of_group = FetchObject { payload_len: 0, status: ObjectStatus::EndOfGroup, ..with_properties.clone() };
+        let entries = [object(2, 0, 0), object(2, 1, 0), FetchEntry::Object(with_properties), FetchEntry::Object(end_of_group)];
+        round_trip(version, GroupOrder::Ascending, &entries);
+    }
+
+    #[test]
+    fn draft_14_object_as_its_figure_35() {
+        let bytes = round_trip(MOQ_VERSION_DRAFT_14, GroupOrder::Ascending, &[object(2, 3, 1)]);
+        // Group, Subgroup, Object, Priority, Extension Headers Length, Payload Length
+        assert_eq!(bytes, [2, 1, 3, 7, 0, 3]);
+    }
+
+    /// draft-ietf-moq-transport-15 §10.4.4
+    #[test]
+    fn draft_15_carries_the_status_of_an_object_without_payload() {
+        let end_of_group = FetchEntry::Object(FetchObject { payload_len: 0, status: ObjectStatus::EndOfGroup, ..match object(2, 4, 0) { FetchEntry::Object(o) => o, _ => unreachable!() } });
+        round_trip(MOQ_VERSION_DRAFT_15, GroupOrder::Ascending, &[object(2, 3, 0), end_of_group.clone()]);
+        let mut buf = vec![];
+        let encoded = FetchStream::new(MOQ_VERSION_DRAFT_16, GroupOrder::Ascending).encode(&mut MOQ_VERSION_DRAFT_16.writer(&mut buf), &end_of_group);
+        assert!(matches!(encoded, Err(Error::Unencodable(_))), "{encoded:?}");
     }
 
     #[rstest]

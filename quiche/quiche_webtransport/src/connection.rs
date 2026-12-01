@@ -94,7 +94,7 @@ impl Connection {
         available_protocols: &[String],
     ) -> Result<SessionId> {
         let Perspective::Client { pending_requests } = &mut self.perspective else { panic!("Perspective is not client") };
-        let draft_16 = crate::draft_16_by_peer(h3);
+        let draft_16 = crate::draft_16_on_by_peer(h3);
         let mut hdrs = vec![
                 h3::Header::new(b":method", METHOD_CONNECT),
                 h3::Header::new(b":protocol", if draft_16 { PROTOCOL_HEADER_WEBTRANSPORT_H3 } else { PROTOCOL_HEADER_WEBTRANSPORT }),
@@ -145,6 +145,10 @@ impl Connection {
                 self.close_connection(e, quic);
                 return;
             }
+        }
+        if matches!(self.perspective, Perspective::Client { .. }) && crate::wt_enabled_invalid(h3) {
+            quic.close(true, h3::WireErrorCode::SettingsError as u64, b"SETTINGS_WT_ENABLED above 1").ok();
+            return;
         }
         if !self.awaits_peer_settings(h3) {
             for (stream_id, list) in std::mem::take(&mut self.deferred_connects) {

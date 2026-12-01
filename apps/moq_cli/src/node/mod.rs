@@ -9,7 +9,9 @@ use log::{error, info};
 use mio::Interest;
 use url::Url;
 
-use moq_object_cache::{begin_or_join, fold, put_datagram, JoinError, NewObject, ObjectCache, PackedObjectCache};
+use moq_object_cache::ObjectCache;
+#[cfg(test)]
+use moq_object_cache::{fold, NewObject};
 use signal_hook_mio::v1_0::Signals;
 use quiche_mio_runner as runner;
 use quiche_mio_runner::quiche_endpoint::{
@@ -30,7 +32,7 @@ use quiche_utils::keepalive_handler::KeepaliveHandler;
 use crate::conn::{ClientActivePubTrack, ConnAppData, Handles, NamespaceSubscriber, TracksSubscriber};
 use crate::file_output::FileOutputState;
 use crate::local_track::{cancel_abandoned, FileInputState, FilterRange, LocalAliasState, LocalTrack, PendingSubscribe, RaceState, TrackStats, TrackSubscription};
-use crate::cache_to_moq::{self, CacheToMoq};
+use moq_session::{FetchIntake, Received, Serving};
 use crate::race::{ensure_race_candidates_established, poll_active_race, replace_lost_leader, resolve_race, trigger_race};
 use crate::args::QuicSettings;
 use crate::{Args, PubTarget, SigAction, TrackPattern};
@@ -120,10 +122,11 @@ struct AppData {
     /// Non-empty also means this node trusts PUBLISH_NAMESPACE announcements
     /// (populates `namespaces` below).
     sub_passive_wildcards: Vec<TrackPattern>,
+    /// The ones of them with `#multi`: their tracks are relayed from every publisher of the namespace, not one
+    /// (draft-ietf-moq-transport-19 §9.3).
+    sub_multi_wildcards: Vec<TrackPattern>,
     relay_namespace: Vec<TrackPattern>,
-    cache_depth: usize,
-    cache_max_obj: usize,
-    cache_avg_obj: usize,
+    cache: crate::args::CacheArgs,
     local_tracks: HashMap<NamespaceTrackname, LocalTrack>,
     local_namespaces: HashSet<Namespace>,
     file_inputs: Vec<FileInputState>,
@@ -196,20 +199,26 @@ struct AppData {
 pub(crate) struct NodeStatus {
     /// Tracks with an accepted upstream subscription.
     pub(crate) subscribed: HashSet<NamespaceTrackname>,
+    /// MoQ sessions past their setup.
+    pub(crate) sessions: usize,
+    /// Namespaces peers announced to this node.
+    pub(crate) namespaces: HashSet<Namespace>,
 }
 
 #[cfg(test)]
-fn publish_status(ad: &AppData) {
+fn publish_status(r: &mut Runner) {
+    let (conns, ad) = r.endpoint.mut_conns_and_app_data();
+    let sessions = conns.iter_mut().filter(|(_, conn)| conn.app_data.moq_helper.is_ready()).count();
     let subscribed = ad.local_tracks.iter()
         .filter(|(_, track)| track.subscriptions.iter().any(|s| s.track_alias.is_some()))
         .map(|(nt, _)| nt.clone())
         .collect();
-    ad.status.lock().unwrap().subscribed = subscribed;
+    *ad.status.lock().unwrap() = NodeStatus { subscribed, sessions, namespaces: ad.namespaces.keys().cloned().collect() };
 }
 
 impl AppData {
     fn new_local_track(&self) -> LocalTrack {
-        LocalTrack::new(self.cache_depth, self.cache_max_obj, self.cache_avg_obj, None)
+        LocalTrack::new(self.cache, None)
     }
 }
 
@@ -247,7 +256,9 @@ fn post_handle_recvs(r: &mut Runner) {
         .filter_map(|t| t.race.as_ref()?.active.as_ref()?.deadline);
     let fill_deadlines = r.endpoint.app_data().local_tracks.values()
         .flat_map(|t| t.fill.fetches.iter().map(|f| f.deadline));
-    for deadline in race_deadlines.chain(fill_deadlines) {
+    let output_deadlines = r.endpoint.app_data().local_tracks.values()
+        .flat_map(|t| t.file_outputs.iter().filter_map(|out| out.due()));
+    for deadline in race_deadlines.chain(fill_deadlines).chain(output_deadlines) {
         app_timeout = earlier(app_timeout, deadline.saturating_duration_since(now));
     }
 
@@ -273,7 +284,7 @@ fn post_handle_recvs(r: &mut Runner) {
         moq.session.send_padding(&mut moq.t);
     });
     #[cfg(test)]
-    publish_status(r.endpoint.app_data());
+    publish_status(r);
 }
 
 /// Pulls objects in from each track's subscriptions into its cache and
@@ -288,8 +299,7 @@ fn drive_tracks(r: &mut Runner) {
             any_progress |= progress | drive_cache_fill(nt, track, conns);
             if let Some(winner) = race_winner { resolve_race(nt, track, winner, conns); }
             drive_pending_subscribes(nt, track, conns);
-            let cache = &track.cache;
-            for out in &mut track.file_outputs { out.drain(cache); }
+            track.drain_outputs();
         }
         // one egress pass across all tracks: priority orders aliases across tracks
         any_progress |= forward_local_tracks(&mut ad.local_tracks, conns);
@@ -336,12 +346,12 @@ mod tests {
 
     #[test]
     fn resume_location_is_first_incomplete_object() {
-        let mut track = LocalTrack::new(8, 64, 16, None);
+        let mut track = LocalTrack::new(crate::args::CacheArgs { depth: 8, max_obj: 64, avg_obj: 16, reserve: 0 }, None);
         assert_eq!(track.resume_location(), None);
 
         let location = |object| Location { group: 0, object };
         for object in 0..3 {
-            track.cache.begin(NewObject::new(location(object), 4)).unwrap();
+            track.cache.begin(NewObject::new(location(object), 4, Default::default())).unwrap();
         }
         fold(&mut track.cache, location(0), 4, b"full");
         fold(&mut track.cache, location(1), 2, b"pa");
@@ -373,15 +383,15 @@ mod tests {
 
     #[test]
     fn abandoned_object_survives_while_another_source_fills_it() {
-        let mut track = LocalTrack::new(8, 64, 16, None);
+        let mut track = LocalTrack::new(crate::args::CacheArgs { depth: 8, max_obj: 64, avg_obj: 16, reserve: 0 }, None);
         let shared = Location { group: 0, object: 0 };
         let done = Location { group: 0, object: 1 };
         for loc in [shared, done] {
-            track.cache.begin(NewObject::new(loc, 4)).unwrap();
+            track.cache.begin(NewObject::new(loc, 4, Default::default())).unwrap();
         }
         fold(&mut track.cache, done, 4, b"full");
         let mut other = TrackSubscription::new(ClientId::default(), false, SubscribeOptions::default());
-        other.in_progress.push((shared, 4));
+        other.intake.in_progress.push((shared, 4));
         track.subscriptions.push(other);
 
         cancel_abandoned(&mut track.cache, &track.subscriptions, &mut track.stats, shared);

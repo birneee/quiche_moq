@@ -14,6 +14,9 @@ pub enum Error {
     UnknownMessage(u64),
     /// A value the wire can't carry, e.g. a QUIC varint of 2^62 or more.
     Unencodable(&'static str),
+    /// A key-value structure that can't be decoded, e.g. a Token (draft-ietf-moq-transport-19 §10.2.2): the
+    /// session closes with KEY_VALUE_FORMATTING_ERROR.
+    KeyValueFormatting(String),
 }
 
 impl From<DecodeError> for Error {

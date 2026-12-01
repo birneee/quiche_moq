@@ -11,11 +11,20 @@ keywords = ["moq", "quic", "media", "streaming", "webtransport"]
 [dependencies]
 moq_core = { workspace = true }
 moq_object_cache = { workspace = true }
+moq_session = { workspace = true }
 log = { workspace = true }
 # futures-channel only (oneshot/mpsc) — no executor, no platform deps, same
 # constraint as the rest of this crate.
 futures = { version = "0.3", default-features = false, features = ["std"] }
+# the jitter buffer, a timer on any runtime and a clock that also runs in a browser
+futures-timer = "3"
+moq_playback = { workspace = true }
+web-time = { workspace = true }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+futures-timer = { version = "3", features = ["wasm-bindgen"] }
 
 [dev-dependencies]
+moq_loc = { workspace = true }
 futures = { version = "0.3", default-features = false, features = ["executor"] }
 moq_core = { workspace = true, features = ["test-utils"] }

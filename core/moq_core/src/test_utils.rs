@@ -74,8 +74,8 @@ pub struct MockTransport {
     net: Rc<RefCell<Network>>,
     /// Error code of `close_session`, if called.
     pub closed_with: Option<SessionCloseCode>,
-    /// Last urgency `set_stream_priority` set per stream.
-    pub urgencies: HashMap<u64, u8>,
+    /// Last urgency and order `set_stream_priority` set per stream.
+    pub priorities: HashMap<u64, (u8, u8)>,
     /// Streams the peer stopped (STOP_SENDING): sending on them fails.
     pub stopped: HashSet<u64>,
     /// The peer's stream limit is reached: opening streams fails.
@@ -90,7 +90,7 @@ impl MockTransport {
             next_bidi: if is_server { 1 } else { 0 },
             net,
             closed_with: None,
-            urgencies: HashMap::new(),
+            priorities: HashMap::new(),
             stopped: HashSet::new(),
             streams_blocked: false,
         }
@@ -171,8 +171,8 @@ impl Transport for MockTransport {
         Ok(id)
     }
 
-    fn set_stream_priority(&mut self, stream_id: u64, urgency: u8, _incremental: bool) {
-        self.urgencies.insert(stream_id, urgency);
+    fn set_stream_priority(&mut self, stream_id: u64, urgency: u8, order: u8, _incremental: bool) {
+        self.priorities.insert(stream_id, (urgency, order));
     }
 
     fn reset_stream(&mut self, stream_id: u64, code: ResetCode) {
@@ -182,7 +182,7 @@ impl Transport for MockTransport {
         half.reset_staged = Some(code.into());
     }
 
-    /// Ignored, like moq_web and moq_tokio do: the writer isn't blocked.
+    /// Ignored, like a browser does: the writer isn't blocked.
     fn stop_sending(&mut self, _stream_id: u64, _code: ResetCode) -> bool {
         false
     }
@@ -191,7 +191,7 @@ impl Transport for MockTransport {
         self.stopped.contains(&stream_id)
     }
 
-    fn stream_finished(&self, stream_id: u64) -> bool {
+    fn stream_finished(&mut self, stream_id: u64) -> bool {
         let mut net = self.net.borrow_mut();
         Self::own_half(net.streams.entry(stream_id).or_default(), self.is_server).fin_visible
     }

@@ -37,7 +37,7 @@ impl ControlMessage for ClientSetupMessage {
                 b.varint(*supported_version)?;
             }
         }
-        self.options.to_pairs(version).to_bytes(b, version)?;
+        self.options.to_pairs(version)?.to_bytes(b, version)?;
         Ok(())
     }
 

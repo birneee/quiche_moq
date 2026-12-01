@@ -1,0 +1,18 @@
+[package]
+name = "moq_session"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+description = "MoQ sessions with cached tracks: moq_core's session filling and serving moq_object_cache, sans-IO"
+readme = "README.md"
+repository.workspace = true
+keywords = ["moq", "quic", "media", "streaming", "webtransport"]
+categories = ["network-programming", "multimedia", "no-std"]
+
+[dependencies]
+log = { workspace = true }
+moq_core = { path = "../moq_core", version = "0.1.0", default-features = false }
+moq_object_cache = { workspace = true }
+
+[dev-dependencies]
+moq_core = { path = "../moq_core", version = "0.1.0", features = ["std", "test-utils"] }

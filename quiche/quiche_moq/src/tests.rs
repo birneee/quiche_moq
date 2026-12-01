@@ -5,7 +5,7 @@ use moq_core::Error;
 use moq_core::test_utils::{find_event, next_publish, next_request, next_subscribe, subscribe_response};
 use moq_wire::object::ObjectHeader;
 use moq_wire::TrackAlias;
-use crate::SubscribeOptions;
+use crate::{PublishOptions, SubscribeOptions};
 use moq_wire::{MOQ_VERSION_DRAFT_07, MOQ_VERSION_DRAFT_08, MOQ_VERSION_DRAFT_09, MOQ_VERSION_DRAFT_10, MOQ_VERSION_DRAFT_11, MOQ_VERSION_DRAFT_12, MOQ_VERSION_DRAFT_13, MOQ_VERSION_DRAFT_14, MOQ_VERSION_DRAFT_15, MOQ_VERSION_DRAFT_16, Version};
 use moq_wire::location::Location;
 use moq_wire::KeyValuePairs;
@@ -37,7 +37,7 @@ test_webtransport_moq_versions! {
 
 #[test]
 fn delivery_timeout() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_moq_pipe(config);
 
     // Subscriber requests with a 5000ms delivery_timeout.
@@ -79,7 +79,7 @@ fn delivery_timeout() {
 
 #[test]
 fn max_cache_duration() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_moq_pipe(config);
 
     let mut client = p.client();
@@ -88,7 +88,7 @@ fn max_cache_duration() {
 
     let request = next_subscribe(p.server().session);
     // Accept with a 5000ms max_cache_duration.
-    let ok = SubscribeOk { largest_location: Some(Location { group: 1, object: 0 }), max_cache_duration: Some(5000) };
+    let ok = SubscribeOk { largest_location: Some(Location { group: 1, object: 0 }), ..Default::default() }.max_cache_duration(5000);
     let mut server = p.server();
     let publication = server.session.accept_request(request, ok, &mut server.t).unwrap();
     let track_alias = publication.track_alias();
@@ -119,7 +119,7 @@ fn max_cache_duration() {
 /// aggregation logic performs against the upstream publisher.
 #[test]
 fn relay_raises_upstream_delivery_timeout_via_request_update() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_moq_pipe(config);
 
     // Relay subscribes upstream with its first (only) downstream
@@ -164,7 +164,7 @@ fn relay_raises_upstream_delivery_timeout_via_request_update() {
 /// like in moq_cli) and threads the value between them the same way.
 #[test]
 fn relay_propagates_max_cache_duration_from_upstream_to_downstream() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
 
     // Pipe A: origin publisher (server) <-> relay's upstream-facing session (client).
     let mut upstream_pipe = init_moq_pipe(config.clone());
@@ -182,17 +182,17 @@ fn relay_propagates_max_cache_duration_from_upstream_to_downstream() {
     // Origin accepts with an 8-second max_cache_duration.
     let request = next_subscribe(upstream_pipe.server().session);
     let mut server = upstream_pipe.server();
-    let _publication = server.session.accept_request(request, SubscribeOk { largest_location: None, max_cache_duration: Some(8_000) }, &mut server.t).unwrap();
+    let _publication = server.session.accept_request(request, SubscribeOk::default().max_cache_duration(8_000), &mut server.t).unwrap();
     upstream_pipe.advance().unwrap();
     let (_, ok_msg) = subscribe_response(upstream_pipe.client().session, up_subscription.request_id()).unwrap().unwrap();
-    let max_cache_duration = ok_msg.max_cache_duration();
-    assert_eq!(max_cache_duration, Some(8_000));
+    assert_eq!(ok_msg.max_cache_duration(), Some(8_000));
+    let track_properties = ok_msg.track_properties().clone();
 
     // Relay propagates that same value to its own downstream subscriber's SUBSCRIBE_OK.
     let relay_publication = {
         let mut s = downstream_pipe.server();
         let request = next_subscribe(s.session);
-        s.session.accept_request(request, SubscribeOk { largest_location: None, max_cache_duration }, &mut s.t).unwrap()
+        s.session.accept_request(request, SubscribeOk { largest_location: None, track_properties: track_properties.clone() }, &mut s.t).unwrap()
     };
     let relay_alias = relay_publication.track_alias();
     downstream_pipe.advance().unwrap();
@@ -213,12 +213,12 @@ fn relay_propagates_max_cache_duration_from_upstream_to_downstream() {
 /// publisher streams an object, subscriber reads it.
 #[test]
 fn publish_track() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_moq_pipe(config);
 
     // Publisher (server side) sends PUBLISH and immediately streams an object.
     let mut server = p.server();
-    let publication = server.session.publish_track("n1--t1".parse().unwrap(), KeyValuePairs::new(), true, None, &mut server.t).unwrap();
+    let publication = server.session.publish_track("n1--t1".parse().unwrap(), KeyValuePairs::new(), PublishOptions::default(), &mut server.t).unwrap();
     let (pub_request_id, track_alias) = (publication.request_id(), publication.track_alias());
     server.session.send_obj_hdr(track_alias, OutgoingObject::new(Location { group: 0, object: 0 }, 0, 5), &mut server.t).unwrap();
     let n = server.session.send_obj_pld(track_alias, Location { group: 0, object: 0 }, b"hello", &mut server.t).unwrap();
@@ -277,7 +277,7 @@ fn subscribed_track(p: &mut MoqPipe) -> TrackAlias {
 /// stream instead of opening a new one.
 #[test]
 fn send_object_continues_contiguous_group() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_moq_pipe(config);
     let track_alias = subscribed_track(&mut p);
 
@@ -293,7 +293,7 @@ fn send_object_continues_contiguous_group() {
 /// would otherwise be contiguous.
 #[test]
 fn send_object_different_subgroup_id_opens_new_subgroup() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_moq_pipe(config);
     let track_alias = subscribed_track(&mut p);
 
@@ -309,7 +309,7 @@ fn send_object_different_subgroup_id_opens_new_subgroup() {
 /// no confirmation), and a declared `prior_object_id_gap` is visible on the wire.
 #[test]
 fn send_object_with_confirmed_gap_continues_subgroup() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_moq_pipe(config);
     let track_alias = subscribed_track(&mut p);
 
@@ -342,7 +342,7 @@ fn send_object_with_confirmed_gap_continues_subgroup() {
 /// retroactively cover an object_id already sent, is rejected.
 #[test]
 fn send_object_rejects_invalid_gap() {
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_moq_pipe(config);
     let track_alias = subscribed_track(&mut p);
 
@@ -398,7 +398,7 @@ fn test_webtransport_moq(version: Version) {
 fn run_priority_round_trips(priority_a: u8, priority_b: u8, rounds: usize) -> (usize, usize) {
     use quiche::test_utils::{emit_flight, process_flight};
 
-    let config = Config { version_negotiation: VersionNegotiation::Pinned(MOQ_VERSION_DRAFT_16), ..Config::default() };
+    let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_moq_pipe(config);
 
     let mut client = p.client();

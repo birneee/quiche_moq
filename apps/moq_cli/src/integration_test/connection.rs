@@ -4,7 +4,7 @@ use super::*;
 
 /// A second, independent subscriber connecting after the first disconnects
 /// must still be served correctly — proves the first's teardown only tore
-/// down its own `CacheToMoq` entry, not the `LocalTrack` itself
+/// down its own `Serving` entry, not the `LocalTrack` itself
 /// (its cache, or any other subscriber's state).
 #[test]
 fn subscriber_disconnect_does_not_affect_publisher() {

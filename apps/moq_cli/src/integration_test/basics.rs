@@ -38,7 +38,7 @@ fn integration_pub_sub_roundtrip(
         connect: vec![format!("https://127.0.0.1:{port}").parse().unwrap()],
         setup_version: Some(version),
         subscribe: vec![sub_arg(&track)],
-        out: vec![OutArg { track: track.clone(), file: Some(out_path.clone()), output_kind: crate::file_output::OutputKind::lines(separator) }],
+        out: vec![OutArg { track: track.clone(), file: Some(out_path.clone()), output_kind: crate::file_output::OutputKind::lines(separator), max_jitter: None }],
         ..Default::default()
     };
 
@@ -229,7 +229,7 @@ fn graceful_shutdown_closes_peer_promptly() {
 
     let (listen_thread, listen_stop) = node::run_stoppable(listen_args);
     let (connect_thread, connect_stop) = node::run_stoppable(connect_args);
-    std::thread::sleep(Duration::from_millis(200)); // allow the session to establish
+    connect_stop.wait_sessions(1);
 
     // Trigger the listener's graceful shutdown; it should close its session
     // with the connector before its own thread exits.

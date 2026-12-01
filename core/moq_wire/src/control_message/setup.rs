@@ -19,7 +19,7 @@ impl ControlMessage for SetupMessage {
         if version.draft() < 17 {
             return Err(Error::Unsupported(format!("SETUP in draft {}, CLIENT_SETUP and SERVER_SETUP there", version.draft())));
         }
-        self.options.to_pairs(version).encode_uncounted(b, version)
+        self.options.to_pairs(version)?.encode_uncounted(b, version)
     }
 
     fn from_body_bytes(b: &mut Reader<'_, Frame>, version: Version) -> Result<Self> {

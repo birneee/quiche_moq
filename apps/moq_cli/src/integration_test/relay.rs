@@ -42,18 +42,17 @@ fn relay_forwards_publisher_to_subscriber() {
     };
 
     let (relay_thread, relay_stop) = node::run_stoppable(relay_args);
-    std::thread::sleep(Duration::from_millis(150));
     // Publisher must connect and have its PUBLISH_NAMESPACE accepted before
     // the subscriber's SUBSCRIBE arrives: the relay rejects outright (no
     // retry) a SUBSCRIBE for a namespace it doesn't know about yet.
     let (pub_thread, pub_stop) = node::run_stoppable(pub_args);
-    std::thread::sleep(Duration::from_millis(200));
+    relay_stop.wait_namespace(track.namespace());
     let (sub_thread, sub_stop) = node::run_stoppable(sub_args);
     sub_stop.wait_subscribed(&track);
 
     write_and_close(pub_w, TEST_LINES);
 
-    std::thread::sleep(Duration::from_millis(600));
+    let output = wait_for_file_len(&out_path, TEST_LINES.len(), Duration::from_secs(5));
 
     drop(sub_stop);
     sub_thread.join().unwrap();
@@ -62,22 +61,19 @@ fn relay_forwards_publisher_to_subscriber() {
     drop(relay_stop);
     relay_thread.join().unwrap();
     unsafe { libc::close(pub_r) };
-
-    let output = std::fs::read(&out_path).unwrap();
     assert_eq!(output, TEST_LINES);
 }
 
-/// Over WebTransport and over native QUIC for moqt:// URLs (draft-ietf-moq-transport-18 §3.1.4),
-/// objects published in streams or datagrams are relayed alike (§11.3).
+/// Over WebTransport and over native QUIC for moqt:// URLs (draft-ietf-moq-transport-18 §3.1.4, ALPN moq-00 until
+/// draft 14), objects published in streams or datagrams are relayed alike (§11.3).
 #[rstest::rstest]
-fn relay_forwards_over_each_transport(#[values(false, true)] native: bool, #[values(false, true)] datagram: bool) {
+fn relay_forwards_over_each_transport(#[values("14", "18")] draft: &str, #[values(false, true)] native: bool, #[values(false, true)] datagram: bool) {
     let relay_port = free_udp_port();
     let (pub_r, pub_w) = make_pipe();
     let out_file = tempfile::NamedTempFile::new().unwrap();
     let out_path = out_file.path().to_path_buf();
     let track: NamespaceTrackname = "relayed--lines".parse().unwrap();
-    // ALPN names the draft from 15, datagrams of this form from 14
-    let version: MoqVersionArg = "18".parse().unwrap();
+    let version: MoqVersionArg = draft.parse().unwrap();
     let scheme = if native { "moqt" } else { "https" };
 
     let relay_args = Args {
@@ -102,15 +98,14 @@ fn relay_forwards_over_each_transport(#[values(false, true)] native: bool, #[val
     };
 
     let (relay_thread, relay_stop) = node::run_stoppable(relay_args);
-    std::thread::sleep(Duration::from_millis(150));
     let (pub_thread, pub_stop) = node::run_stoppable(pub_args);
-    std::thread::sleep(Duration::from_millis(200));
+    relay_stop.wait_namespace(track.namespace());
     let (sub_thread, sub_stop) = node::run_stoppable(sub_args);
     sub_stop.wait_subscribed(&track);
 
     write_and_close(pub_w, TEST_LINES);
 
-    std::thread::sleep(Duration::from_millis(600));
+    let output = wait_for_file_len(&out_path, TEST_LINES.len(), Duration::from_secs(5));
 
     drop(sub_stop);
     sub_thread.join().unwrap();
@@ -119,8 +114,6 @@ fn relay_forwards_over_each_transport(#[values(false, true)] native: bool, #[val
     drop(relay_stop);
     relay_thread.join().unwrap();
     unsafe { libc::close(pub_r) };
-
-    let output = std::fs::read(&out_path).unwrap();
     assert_eq!(output, TEST_LINES);
 }
 
@@ -161,7 +154,6 @@ fn relay_holds_subscribe_until_publisher_appears() {
     };
 
     let (relay_thread, relay_stop) = node::run_stoppable(relay_args);
-    std::thread::sleep(Duration::from_millis(150));
     let (sub_thread, sub_stop) = node::run_stoppable(sub_args);
     std::thread::sleep(Duration::from_millis(300));
     let (pub_thread, pub_stop) = node::run_stoppable(pub_args);
@@ -169,7 +161,7 @@ fn relay_holds_subscribe_until_publisher_appears() {
 
     write_and_close(pub_w, TEST_LINES);
 
-    std::thread::sleep(Duration::from_millis(600));
+    let output = wait_for_file_len(&out_path, TEST_LINES.len(), Duration::from_secs(5));
 
     drop(sub_stop);
     sub_thread.join().unwrap();
@@ -178,8 +170,6 @@ fn relay_holds_subscribe_until_publisher_appears() {
     drop(relay_stop);
     relay_thread.join().unwrap();
     unsafe { libc::close(pub_r) };
-
-    let output = std::fs::read(&out_path).unwrap();
     assert_eq!(output, TEST_LINES);
 }
 
@@ -217,9 +207,8 @@ fn relay_forwards_upstream_only_if_wanted_or_prewarm(#[case] prewarm: bool, #[ca
     };
 
     let (relay_thread, relay_stop) = node::run_stoppable(relay_args);
-    std::thread::sleep(Duration::from_millis(150));
     let (pub_thread, pub_stop) = node::run_stoppable(pub_args);
-    std::thread::sleep(Duration::from_millis(200));
+    relay_stop.wait_namespace(track.namespace());
     let (paused_thread, paused_stop) = node::run_stoppable(sub_args(false));
     paused_stop.wait_subscribed(&track);
     let (sub_thread, sub_stop) = node::run_stoppable(sub_args(true));
@@ -294,7 +283,6 @@ fn relay_delivers_what_starts_before_its_upstream_subscription(#[values(false, t
     };
 
     let (relay_thread, relay_stop) = node::run_stoppable(relay_args);
-    std::thread::sleep(Duration::from_millis(150));
     let (pub_thread, pub_stop) = node::run_stoppable(pub_args);
     write_and_close(pub_w, TEST_LINES);
     std::thread::sleep(Duration::from_millis(300));
@@ -464,7 +452,6 @@ fn relay_session_where_one_side_leaves(track: &NamespaceTrackname, publisher_lea
     };
 
     let (relay_thread, relay_stop) = node::run_stoppable(relay_args);
-    std::thread::sleep(Duration::from_millis(150));
     let (pub_thread, pub_stop) = node::run_stoppable(pub_args);
     std::thread::sleep(Duration::from_millis(200));
     let (sub_thread, sub_stop) = node::run_stoppable(sub_args);
@@ -487,6 +474,72 @@ fn relay_session_where_one_side_leaves(track: &NamespaceTrackname, publisher_lea
     relay_thread.join().unwrap();
     unsafe { libc::close(pub_r); libc::close(pub_w) };
     (control_messages(relay_qlog.path()), control_messages(sub_qlog.path()))
+}
+
+/// With `#multi` a relay subscribes to every publisher that announced the track's namespace, also one that
+/// announces it later (draft-ietf-moq-transport-19 §9.3), without it to one. Their objects are the same, the
+/// subscriber gets each once.
+#[rstest::rstest]
+fn relay_subscribes_to_every_publisher_of_a_namespace_if_multi(#[values(false, true)] multi: bool) {
+    let relay_port = free_udp_port();
+    let out_file = tempfile::NamedTempFile::new().unwrap();
+    let out_path = out_file.path().to_path_buf();
+    let track: NamespaceTrackname = "relayall--track".parse().unwrap();
+
+    let relay_args = Args {
+        listen: Some(relay_port.into()),
+        subscribe: vec![if multi { "*#multi" } else { "*" }.parse().unwrap()],
+        ..Default::default()
+    };
+    let publisher = || {
+        let (read, write) = make_pipe();
+        let qlog = tempfile::tempdir().unwrap();
+        let args = Args {
+            connect: vec![format!("https://127.0.0.1:{relay_port}").parse().unwrap()],
+            publish: vec![pub_passive_arg(&track), announce_ns(&track)],
+            r#in: vec![in_arg(read, &track, b'\n')],
+            qlog_dir: Some(qlog.path().to_path_buf()),
+            ..Default::default()
+        };
+        let (thread, stop) = node::run_stoppable(args);
+        (thread, stop, read, write, qlog)
+    };
+    let sub_args = Args {
+        connect: vec![format!("https://127.0.0.1:{relay_port}#upstream").parse().unwrap()],
+        subscribe: vec![sub_arg(&track)],
+        out: vec![out_arg(&track, out_path.clone())],
+        ..Default::default()
+    };
+
+    let (relay_thread, relay_stop) = node::run_stoppable(relay_args);
+    let mut publishers = vec![publisher(), publisher()];
+    std::thread::sleep(Duration::from_millis(200));
+    let (sub_thread, sub_stop) = node::run_stoppable(sub_args);
+    sub_stop.wait_subscribed(&track);
+    publishers.push(publisher());
+    std::thread::sleep(Duration::from_millis(300));
+    for (.., write, _) in &publishers {
+        write_only(*write, TEST_LINES);
+    }
+    let output = wait_for_file_len(&out_path, TEST_LINES.len(), Duration::from_secs(5));
+    std::thread::sleep(Duration::from_millis(200));
+
+    drop(sub_stop);
+    sub_thread.join().unwrap();
+    let mut subscribed = Vec::new();
+    for (thread, stop, read, write, qlog) in publishers {
+        drop(stop);
+        thread.join().unwrap();
+        unsafe { libc::close(read); libc::close(write) };
+        let subscribes = control_messages(qlog.path()).iter().filter(|(name, m)| name == "moqt:control_message_parsed" && m["type"] == "subscribe").count();
+        subscribed.push(subscribes);
+    }
+    drop(relay_stop);
+    relay_thread.join().unwrap();
+
+    assert_eq!(subscribed, if multi { [1, 1, 1] } else { [1, 0, 0] });
+    assert_eq!(output, TEST_LINES);
+    assert_eq!(std::fs::read(&out_path).unwrap(), TEST_LINES, "each object once");
 }
 
 /// The relayed publisher disconnects: the subscriber gets PUBLISH_DONE
@@ -582,6 +635,87 @@ fn relay_chains_through_upstream() {
     unsafe { libc::close(pub_r) };
 
     assert_eq!(output, TEST_LINES, "objects must flow through both relay hops to the final subscriber");
+}
+
+/// origin ← relayA ← relayB ← subscribers. relayB learns from relayA's SUBSCRIBE_OK that an object was
+/// published before its subscription and fetches it from relayA, whose cache lacks it just the same: objects
+/// it does not know are confirmed upstream, here fetched from the origin (draft-ietf-moq-transport-19 §10.12),
+/// not left out as if they did not exist.
+#[test]
+fn relay_fetches_upstream_what_its_cache_does_not_know() {
+    let origin_port = free_udp_port();
+    let relay_a_port = free_udp_port();
+    let relay_b_port = free_udp_port();
+    let (pub_r, pub_w) = make_pipe();
+    let out_file = tempfile::NamedTempFile::new().unwrap();
+    let out_path = out_file.path().to_path_buf();
+    let track: NamespaceTrackname = "fillchain--early".parse().unwrap();
+    // FETCH from draft 15
+    let version: MoqVersionArg = "18".parse().unwrap();
+    let (before, after) = TEST_LINES.split_at(b"hello\n".len());
+
+    let origin_args = Args {
+        listen: Some(origin_port.into()),
+        setup_version: Some(version),
+        publish: vec![pub_passive_arg(&track), "fillchain".parse().unwrap()],
+        r#in: vec![in_arg(pub_r, &track, b'\n')],
+        ..Default::default()
+    };
+    let relay_a_args = Args {
+        listen: Some(relay_a_port.into()),
+        setup_version: Some(version),
+        connect: vec![format!("https://127.0.0.1:{origin_port}#upstream").parse().unwrap()],
+        relay_namespace: vec!["*".parse().unwrap()],
+        subscribe: vec!["*".parse().unwrap()],
+        ..Default::default()
+    };
+    let relay_b_args = Args {
+        listen: Some(relay_b_port.into()),
+        setup_version: Some(version),
+        connect: vec![format!("https://127.0.0.1:{relay_a_port}#upstream").parse().unwrap()],
+        subscribe: vec!["*".parse().unwrap()],
+        ..Default::default()
+    };
+    let earlier_args = Args {
+        setup_version: Some(version),
+        connect: vec![format!("https://127.0.0.1:{relay_b_port}#upstream").parse().unwrap()],
+        subscribe: vec![sub_arg(&track)],
+        ..Default::default()
+    };
+    let mut sub = sub_arg(&track);
+    sub.options.filter = LocationFilter::AbsoluteStart { start: Location { group: 0, object: 0 } };
+    let sub_args = Args {
+        setup_version: Some(version),
+        connect: vec![format!("https://127.0.0.1:{relay_b_port}#upstream").parse().unwrap()],
+        subscribe: vec![sub],
+        // what relay B fills by FETCH may arrive after what it had cached: written in order nonetheless. Longer than
+        // the test waits: the gaps are settled by what is known not to exist, the end of each group, not by time
+        out: vec![OutArg { max_jitter: Some(Duration::from_secs(5)), ..out_arg(&track, out_path.clone()) }],
+        ..Default::default()
+    };
+
+    let (origin_thread, origin_stop) = node::run_stoppable(origin_args);
+    let (relay_a_thread, relay_a_stop) = node::run_stoppable(relay_a_args);
+    std::thread::sleep(Duration::from_millis(250));
+    let (relay_b_thread, relay_b_stop) = node::run_stoppable(relay_b_args);
+    write_only(pub_w, before);
+    std::thread::sleep(Duration::from_millis(400));
+    // both relays subscribe after the first object
+    let (earlier_thread, earlier_stop) = node::run_stoppable(earlier_args);
+    earlier_stop.wait_subscribed(&track);
+    let (sub_thread, sub_stop) = node::run_stoppable(sub_args);
+    sub_stop.wait_subscribed(&track);
+    write_and_close(pub_w, after);
+
+    let output = wait_for_file_len(&out_path, TEST_LINES.len(), Duration::from_secs(5));
+
+    for (thread, stop) in [(sub_thread, sub_stop), (earlier_thread, earlier_stop), (relay_b_thread, relay_b_stop), (relay_a_thread, relay_a_stop), (origin_thread, origin_stop)] {
+        drop(stop);
+        thread.join().unwrap();
+    }
+    unsafe { libc::close(pub_r) };
+
+    assert_eq!(output, TEST_LINES);
 }
 
 /// A relay must drop an object once it's older than the track's
@@ -729,9 +863,8 @@ fn relay_keeps_subscriber_priority_downstream() {
     };
 
     let (relay_thread, relay_stop) = node::run_stoppable(relay_args);
-    std::thread::sleep(Duration::from_millis(150));
     let (pub_thread, pub_stop) = node::run_stoppable(pub_args);
-    std::thread::sleep(Duration::from_millis(200));
+    relay_stop.wait_namespace(track.namespace());
     let (sub_thread, sub_stop) = node::run_stoppable(sub_args);
     sub_stop.wait_subscribed(&track);
     write_and_close(pub_w, TEST_LINES);
@@ -751,4 +884,33 @@ fn relay_keeps_subscriber_priority_downstream() {
         .map(|(_, m)| m["subscriber_priority"].as_u64().unwrap());
     assert_eq!(priority("moqt:control_message_parsed"), Some(5), "from the subscriber");
     assert_eq!(priority("moqt:control_message_created"), Some(moq_wire::DEFAULT_SUBSCRIBER_PRIORITY as u64), "to the publisher");
+}
+
+/// A relay subscribed to a namespace wildcard accepts the announcements it matches, refuses others: a peer can't
+/// make it carry any namespace.
+#[test]
+fn relay_accepts_the_namespaces_its_wildcard_matches() {
+    let relay_port = free_udp_port();
+    let allowed: NamespaceTrackname = "allowed--t".parse().unwrap();
+    let other: NamespaceTrackname = "other--t".parse().unwrap();
+    let relay_args = Args { listen: Some(relay_port.into()), subscribe: vec!["allowed--*".parse().unwrap()], ..Default::default() };
+    let announcer = |track: &NamespaceTrackname| Args {
+        connect: vec![format!("https://127.0.0.1:{relay_port}").parse().unwrap()],
+        publish: vec![announce_ns(track)],
+        ..Default::default()
+    };
+
+    let (relay_thread, relay_stop) = node::run_stoppable(relay_args);
+    let (allowed_thread, allowed_stop) = node::run_stoppable(announcer(&allowed));
+    let (other_thread, other_stop) = node::run_stoppable(announcer(&other));
+    relay_stop.wait_namespace(allowed.namespace());
+    relay_stop.wait_sessions(2);
+    // the refusal travels with the other's announcement, a round trip on loopback
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!relay_stop.has_namespace(other.namespace()));
+
+    for (thread, stop) in [(allowed_thread, allowed_stop), (other_thread, other_stop), (relay_thread, relay_stop)] {
+        drop(stop);
+        thread.join().unwrap();
+    }
 }

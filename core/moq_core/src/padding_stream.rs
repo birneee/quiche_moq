@@ -90,7 +90,7 @@ impl OutPaddingStream {
                             break 'outer;
                         }
                     };
-                    t.set_stream_priority(stream_id, u8::MAX, true);
+                    t.set_stream_priority(stream_id, u8::MAX, u8::MAX, true);
                     self.state = State::Type { stream_id };
                     #[cfg(feature = "qlog")]
                     if let Some(qlog) = t.qlog_streamer() {

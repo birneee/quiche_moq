@@ -1,0 +1,33 @@
+[package]
+name = "moq_compio"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+description = "MoQ over QUIC on compio"
+readme = "README.md"
+repository.workspace = true
+keywords = ["moq", "quic", "media", "streaming", "compio"]
+
+[dependencies]
+bytes = { workspace = true }
+compio-quic = "0.8.2"
+compio-runtime = "0.12"
+moq_core = { workspace = true }
+moq_core_async = { workspace = true }
+moq_web_transport = { workspace = true }
+web-transport-trait = { workspace = true }
+
+[dev-dependencies]
+compio = { version = "0.19.2", features = ["macros", "quic", "runtime", "time"] }
+env_logger = { workspace = true }
+moq_clock = { workspace = true }
+# compio-quic builds TLS with rustls' process default provider
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+
+[[example]]
+name = "compio_time_server"
+path = "examples/time_server.rs"
+
+[[example]]
+name = "compio_time_client"
+path = "examples/time_client.rs"

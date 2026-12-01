@@ -1,0 +1,28 @@
+[package]
+name = "moq_qmux"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+description = "MoQ over qmux, QUIC streams over TCP, on tokio"
+readme = "README.md"
+repository.workspace = true
+keywords = ["moq", "media", "streaming", "tcp"]
+
+[dependencies]
+moq_core_async = { workspace = true }
+moq_web_transport = { workspace = true, features = ["tokio"] }
+qmux = { version = "0.7", default-features = false, features = ["tcp"] }
+tokio = { workspace = true, features = ["net"] }
+
+[dev-dependencies]
+env_logger = { workspace = true }
+moq_clock = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[[example]]
+name = "qmux_time_server"
+path = "examples/time_server.rs"
+
+[[example]]
+name = "qmux_time_client"
+path = "examples/time_client.rs"

@@ -21,3 +21,5 @@ smallvec = { workspace = true }
 env_logger = "0.11.8"
 quiche_mio_runner = { workspace = true }
 boring = { workspace = true }
+chrono = { workspace = true }
+quiche_utils = { workspace = true }

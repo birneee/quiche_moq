@@ -1,6 +1,6 @@
 use crate::prelude::*;
 use crate::role::Role;
-use crate::{BytesKey, KeyValuePair, KeyValuePairs, RequestId, VarintKey, Version};
+use crate::{AuthorizationToken, BytesKey, KeyValuePair, KeyValuePairs, RequestId, VarintKey, Version};
 
 const ROLE: VarintKey = VarintKey::new(0x00);
 const PATH: BytesKey = BytesKey::new(0x01);
@@ -11,6 +11,8 @@ const AUTHORITY: BytesKey = BytesKey::new(0x05);
 // draft 14 gives it 0x05 too, a collision with AUTHORITY that drafts 15 and 16 resolve to 0x07
 const MOQT_IMPLEMENTATION: BytesKey = BytesKey::new(0x07);
 const MAX_REQUEST_UPDATES: VarintKey = VarintKey::new(0x08);
+/// draft 12 on
+const AUTHORIZATION_TOKEN: BytesKey = BytesKey::new(0x03);
 
 /// The Setup Options (draft-ietf-moq-transport-19 §10.3.1) of SETUP, the Setup Parameters of
 /// CLIENT_SETUP and SERVER_SETUP before draft 17. Options a draft lacks are left out, unknown ones ignored.
@@ -32,10 +34,12 @@ pub struct SetupOptions {
     pub max_filter_ranges: u64,
     /// ROLE, draft 7 only
     pub role: Option<Role>,
+    /// AUTHORIZATION TOKEN options, draft 12 on: what authorizes the session
+    pub authorization_tokens: Vec<AuthorizationToken>,
 }
 
 impl SetupOptions {
-    pub(crate) fn to_pairs(&self, version: Version) -> KeyValuePairs {
+    pub(crate) fn to_pairs(&self, version: Version) -> crate::Result<KeyValuePairs> {
         let draft = version.draft();
         let mut pairs = KeyValuePairs::new();
         let mut put_bytes = |key, value: &Option<Vec<u8>>, from_draft| {
@@ -61,10 +65,14 @@ impl SetupOptions {
         if let Some(role) = &self.role && draft == 7 {
             pairs.insert(KeyValuePair::Varint(ROLE, role.to_id()));
         }
-        pairs
+        if draft >= 12 {
+            for token in &self.authorization_tokens {
+                pairs.insert(KeyValuePair::Bytes(AUTHORIZATION_TOKEN, token.encode(version)?));
+            }
+        }
+        Ok(pairs)
     }
 
-    // TODO AUTHORIZATION TOKEN, until then it is ignored like unknown options
     pub(crate) fn from_pairs(pairs: &KeyValuePairs, version: Version) -> crate::Result<Self> {
         let draft = version.draft();
         let bytes = |key, from_draft| pairs.get_bytes(key).filter(|_| draft >= from_draft).map(<[u8]>::to_vec);
@@ -78,6 +86,15 @@ impl SetupOptions {
             max_request_updates: varint(MAX_REQUEST_UPDATES, draft >= 19),
             max_filter_ranges: varint(MAX_FILTER_RANGES, draft >= 19).unwrap_or(0),
             role: varint(ROLE, draft == 7).map(Role::from_id).transpose()?,
+            authorization_tokens: match draft {
+                12.. => pairs.iter()
+                    .filter_map(|pair| match pair {
+                        KeyValuePair::Bytes(key, bytes) if *key == AUTHORIZATION_TOKEN => Some(AuthorizationToken::decode(bytes, version)),
+                        _ => None,
+                    })
+                    .collect::<crate::Result<_>>()?,
+                _ => Vec::new(),
+            },
         })
     }
 }
@@ -87,6 +104,20 @@ mod tests {
     use super::*;
     use crate::{MOQ_VERSION_DRAFT_07, MOQ_VERSION_DRAFT_11, MOQ_VERSION_DRAFT_16, MOQ_VERSION_DRAFT_19};
     use rstest::rstest;
+
+    /// AUTHORIZATION TOKEN options from draft 12 (draft-ietf-moq-transport-14 §9.3.2.5).
+    #[rstest]
+    #[case(MOQ_VERSION_DRAFT_11, false)]
+    #[case(MOQ_VERSION_DRAFT_19, true)]
+    fn authorization_tokens_round_trip(#[case] version: Version, #[case] carried: bool) {
+        let tokens = vec![
+            AuthorizationToken::UseValue { token_type: 0, value: b"a".to_vec() },
+            AuthorizationToken::Register { alias: 2, token_type: 1, value: b"b".to_vec() },
+        ];
+        let options = SetupOptions { authorization_tokens: tokens.clone(), ..SetupOptions::default() };
+        let decoded = SetupOptions::from_pairs(&options.to_pairs(version).unwrap(), version).unwrap();
+        assert_eq!(decoded.authorization_tokens, if carried { tokens } else { Vec::new() });
+    }
 
     fn options() -> SetupOptions {
         SetupOptions {
@@ -98,6 +129,7 @@ mod tests {
             max_request_updates: Some(2),
             max_filter_ranges: 4,
             role: Some(Role::PubSub),
+            authorization_tokens: Vec::new(),
         }
     }
 
@@ -108,7 +140,7 @@ mod tests {
     #[case(MOQ_VERSION_DRAFT_16, SetupOptions { max_request_updates: None, max_filter_ranges: 0, role: None, ..options() })]
     #[case(MOQ_VERSION_DRAFT_19, SetupOptions { max_request_id: None, role: None, ..options() })]
     fn maps_to_each_draft(#[case] version: Version, #[case] expected: SetupOptions) {
-        assert_eq!(SetupOptions::from_pairs(&options().to_pairs(version), version).unwrap(), expected);
+        assert_eq!(SetupOptions::from_pairs(&options().to_pairs(version).unwrap(), version).unwrap(), expected);
     }
 
     #[test]

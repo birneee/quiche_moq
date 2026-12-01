@@ -55,8 +55,8 @@ pub(crate) struct InTrack {
     pub(crate) handover_skip: HashMap<u64, usize>,
     /// Objects received in datagrams and their payloads, not yet handed out.
     datagrams: VecDeque<ReceivedDatagram>,
-    /// What a datagram without its own inherits (draft-ietf-moq-transport-18 §12.4).
-    default_publisher_priority: u8,
+    /// What a datagram or Subgroup without its own inherits (draft-ietf-moq-transport-18 §12.4).
+    pub(crate) default_publisher_priority: u8,
 }
 
 /// An Object received in a datagram, and its payload.

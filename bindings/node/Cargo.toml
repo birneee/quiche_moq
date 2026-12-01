@@ -1,0 +1,21 @@
+[package]
+name = "moq_node"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+description = "Node bindings of moq_quinn by NAPI-RS"
+readme = "README.md"
+repository.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+moq_quinn = { workspace = true }
+napi = { version = "3", default-features = false, features = ["napi4", "tokio_rt"] }
+napi-derive = "3"
+tokio = { workspace = true }
+
+[build-dependencies]
+napi-build = "2"

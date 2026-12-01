@@ -56,7 +56,7 @@ impl ControlMessage for ServerSetupMessage {
         if version.negotiates_in_band() {
             b.varint(self.selected_version.to_wire())?;
         }
-        self.options.to_pairs(version).to_bytes(b, version)?;
+        self.options.to_pairs(version)?.to_bytes(b, version)?;
         Ok(())
     }
 

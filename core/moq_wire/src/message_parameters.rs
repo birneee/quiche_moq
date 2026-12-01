@@ -93,8 +93,8 @@ impl Param {
             Self::PriorityFilter => since(19, 0x27),
             Self::ObjectPropertyFilter => since(19, 0x28),
             Self::TrackPropertyFilter => since(19, 0x29),
-            Self::FillTimeout => since(19, 0x0A),
-            Self::TrackNamespacePrefix => since(19, 0x34),
+            Self::FillTimeout => since(18, 0x0A),
+            Self::TrackNamespacePrefix => since(18, 0x34),
         }
     }
 
@@ -143,6 +143,10 @@ impl MessageParams {
         self.0.push((param, Value::Bytes(v)));
     }
 
+    pub(crate) fn put_namespace(&mut self, param: Param, v: NamespaceTuple) {
+        self.0.push((param, Value::Namespace(v)));
+    }
+
     fn take(&mut self, param: Param) -> Option<Value> {
         let at = self.0.iter().position(|(p, _)| *p == param)?;
         Some(self.0.remove(at).1)
@@ -170,6 +174,13 @@ impl MessageParams {
     pub(crate) fn take_location(&mut self, param: Param) -> Option<Location> {
         match self.take(param)? {
             Value::Location(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn take_namespace(&mut self, param: Param) -> Option<NamespaceTuple> {
+        match self.take(param)? {
+            Value::Namespace(v) => Some(v),
             _ => None,
         }
     }

@@ -1,6 +1,7 @@
 //! Our subscriptions: SUBSCRIBE, receiving their objects, ending them.
 
 use super::*;
+use moq_wire::range_filter::RangeFilters;
 
 impl<Q: DropQueue> MoqTransportSession<Q> {
     /// Subscribes to a track, answered by `Event::SubscribeOk` or `Event::RequestFailed`.
@@ -13,10 +14,10 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
         let request_id = self.available_request_id()?;
         // drafts 7–11: the subscriber picks the alias, its request id
         let track_alias = (!self.effective_version().publisher_assigns_track_alias()).then_some(TrackAlias(request_id.0));
-        let cm = ControlMessageEnum::Subscribe(SubscribeMessage {
+        let mut cm = ControlMessageEnum::Subscribe(SubscribeMessage {
             track_alias,
             subscriber_priority: options.priority,
-            group_order: Some(GroupOrder::Descending),
+            group_order: options.group_order,
             forward: options.forward,
             filter: options.filter,
             object_delivery_timeout: options.delivery_timeout,
@@ -24,7 +25,7 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
             rendezvous_timeout: options.rendezvous_timeout,
             ..SubscribeMessage::new(request_id, namespace_trackname.clone())
         });
-        self.send_request(request_id, &cm, t)?;
+        self.send_request(request_id, &mut cm, t)?;
         self.pending_subscribe.insert(request_id, PendingSubscribe::new(track_alias));
         self.subscription_options.insert(request_id, options);
         self.next_request_id = self.next_request_id.next();
@@ -32,17 +33,26 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
         Ok(Subscription { obligation: self.obligation(DroppedKind::Subscription, request_id) })
     }
 
+    /// The AUTHORIZATION TOKENs our requests and their updates carry from now on (draft-ietf-moq-transport-19
+    /// §10.2.2), e.g. what a relay asks for on SUBSCRIBE and PUBLISH_NAMESPACE. Set again before a request that
+    /// needs others. A REGISTER is sent once, as far as the peer's MAX_AUTH_TOKEN_CACHE_SIZE has room, its alias
+    /// used after; a DELETE frees it.
+    pub fn set_request_authorization(&mut self, tokens: Vec<AuthorizationToken>) {
+        self.request_authorization.set(tokens);
+    }
+
     /// Asks for a track's status, answered by `Event::TrackStatus` or `Event::RequestFailed`.
-    // TODO before draft 13, whose reply is a Status Code that a failure isn't told from by its type
     pub fn track_status(&mut self, namespace_trackname: &NamespaceTrackname, t: &mut impl Transport) -> Result<RequestId> {
-        if self.effective_version().draft() < 13 {
-            return Err(Error::Unimplemented);
+        // draft 07–10: TRACK_STATUS_REQUEST has no ID on the wire, its reply names the track
+        let pre_request_ids = self.effective_version() < MOQ_VERSION_DRAFT_11;
+        self.ensure_open()?;
+        let request_id = if pre_request_ids { self.local_request_id() } else { self.available_request_id()? };
+        let cm = TrackStatusMessage { request_id: Some(request_id), namespace_trackname: namespace_trackname.clone(), authorization_tokens: Vec::new() };
+        self.send_request(request_id, &mut ControlMessageEnum::TrackStatus(cm), t)?;
+        self.pending_track_status.insert(request_id, namespace_trackname.clone());
+        if !pre_request_ids {
+            self.next_request_id = self.next_request_id.next();
         }
-        let request_id = self.available_request_id()?;
-        let cm = TrackStatusMessage { request_id: Some(request_id), namespace_trackname: namespace_trackname.clone() };
-        self.send_request(request_id, &ControlMessageEnum::TrackStatus(cm), t)?;
-        self.pending_track_status.insert(request_id);
-        self.next_request_id = self.next_request_id.next();
         Ok(request_id)
     }
 
@@ -109,12 +119,43 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
             update.forward = Some(forward);
             update.filter = filter;
         }, t)?;
+        self.await_request_update_reply(request_id);
+        Ok(request_id)
+    }
+
+    /// REQUEST_UPDATE of the Range Filters (draft-ietf-moq-transport-19 §5.1.3): a filter parameter named is
+    /// replaced as a whole, removed by `RangeFilters::removing`, the others stay. For the objects not sent yet.
+    /// Returns the update's own Request ID, answered by `Event::RequestUpdateOk`, or `Event::RequestFailed` as
+    /// INVALID_FILTER.
+    pub fn request_update_range_filters(&mut self, subscription: &Subscription<Q>, range_filters: RangeFilters, t: &mut impl Transport) -> Result<RequestId> {
+        let request_id = self.send_request_update(subscription, |update| update.range_filters = range_filters, t)?;
+        self.await_request_update_reply(request_id);
+        Ok(request_id)
+    }
+
+    /// Sends `update` with the tokens of `set_request_authorization`.
+    pub(super) fn send_update(&mut self, existing_request_id: RequestId, request_id: RequestId, mut update: RequestUpdateMessage, t: &mut impl Transport) -> Result<()> {
+        update.authorization_tokens = self.request_authorization.for_request();
+        let version = self.effective_version();
+        let sent = self.control_channel.send_update(existing_request_id, request_id, &ControlMessageEnum::RequestUpdate(update), version, t);
+        self.tokens_sent(request_id, sent.is_ok());
+        match sent {
+            Ok(()) => Ok(()),
+            // encoded before anything is sent
+            Err(e @ (Error::TrackEnded | Error::RequestBlocked | Error::Wire(_))) => Err(e),
+            Err(e) => {
+                self.control_stream_failed(e, t);
+                Err(Error::SessionClosed)
+            }
+        }
+    }
+
+    pub(super) fn await_request_update_reply(&mut self, request_id: RequestId) {
         if self.effective_version().request_update_has_parameters() {
             self.pending_request_updates.insert(request_id);
         } else {
             self.events.push_back(Event::RequestUpdateOk { request_id, largest_location: None });
         }
-        Ok(request_id)
     }
 
     /// Sends a REQUEST_UPDATE of `subscription` that `change` fills in, returns its Request ID, a local one
@@ -141,15 +182,7 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
             update.object_delivery_timeout = options.delivery_timeout;
         }
         let request_id = wire_request_id.unwrap_or_else(|| self.local_request_id());
-        match self.control_channel.send_update(existing_request_id, request_id, &ControlMessageEnum::RequestUpdate(update), version, t) {
-            Ok(()) => {}
-            // encoded before anything is sent
-            Err(e @ (Error::TrackEnded | Error::RequestBlocked | Error::Wire(_))) => return Err(e),
-            Err(e) => {
-                self.control_stream_failed(e, t);
-                return Err(Error::SessionClosed);
-            }
-        }
+        self.send_update(existing_request_id, request_id, update, t)?;
         self.subscription_options.insert(existing_request_id, options);
         if wire_request_id.is_some() {
             self.next_request_id = self.next_request_id.next();
@@ -344,6 +377,7 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
                 Err(e) => return Err(e),
             };
             let Some(track) = self.in_tracks.get_mut(&track_alias) else { return Err(Error::Done) };
+            let publisher_priority = publisher_priority.unwrap_or(track.default_publisher_priority);
             // the stream moved on: its previous object is no longer readable
             track.owned_locations.retain(|_, o| o.stream_id != stream_id);
             match track.owned_locations.get(&loc) {
@@ -466,6 +500,9 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SubscribeOptions {
     pub priority: u8,
+    /// Which groups are sent first when several are ready, the publisher's order if `None`
+    /// (draft-ietf-moq-transport-19 §7.1).
+    pub group_order: Option<GroupOrder>,
     /// OBJECT_DELIVERY_TIMEOUT in milliseconds
     pub delivery_timeout: Option<u64>,
     /// SUBGROUP_DELIVERY_TIMEOUT in milliseconds, draft 18 on
@@ -479,6 +516,6 @@ pub struct SubscribeOptions {
 
 impl Default for SubscribeOptions {
     fn default() -> Self {
-        Self { priority: DEFAULT_SUBSCRIBER_PRIORITY, delivery_timeout: None, subgroup_delivery_timeout: None, filter: LocationFilter::LargestObject, forward: true, rendezvous_timeout: None }
+        Self { priority: DEFAULT_SUBSCRIBER_PRIORITY, group_order: None, delivery_timeout: None, subgroup_delivery_timeout: None, filter: LocationFilter::LargestObject, forward: true, rendezvous_timeout: None }
     }
 }

@@ -177,7 +177,7 @@ impl ControlChannel {
             Topology::Bidi(t.open_bidi_stream()?)
         };
         // draft-19 §7.2: control above all object streams
-        t.set_stream_priority(topology.out_id(), CONTROL_STREAM_URGENCY, false);
+        t.set_stream_priority(topology.out_id(), CONTROL_STREAM_URGENCY, 0, false);
         Ok(Self { topology: Some(topology), ..Self::accept(setup_version) })
     }
 
@@ -214,7 +214,7 @@ impl ControlChannel {
                 let Some(id) = readable.iter().copied().find(|&id| is_bidi_stream(id)) else { return false };
                 Topology::Bidi(id)
             };
-            t.set_stream_priority(topology.out_id(), CONTROL_STREAM_URGENCY, false);
+            t.set_stream_priority(topology.out_id(), CONTROL_STREAM_URGENCY, 0, false);
             self.topology = Some(topology);
         }
         // draft 17+: request and data streams may arrive before the control stream (draft-ietf-moq-transport-19 §3.3)
@@ -443,9 +443,10 @@ impl ControlChannel {
     /// the "requests begin their own stream" model; on older drafts it's just
     /// queued on the shared control channel like any other message.
     pub(crate) fn send_request(&mut self, request_id: RequestId, cm: &ControlMessageEnum, version: Version, t: &mut impl Transport) -> Result<()> {
-        if self.uses_per_request_streams() {
+        // draft 16 gives SUBSCRIBE_NAMESPACE a stream of its own too
+        if self.uses_per_request_streams() || matches!(cm, ControlMessageEnum::SubscribeNamespace(_)) {
             let stream_id = t.open_bidi_stream()?;
-            t.set_stream_priority(stream_id, REQUEST_STREAM_URGENCY, false);
+            t.set_stream_priority(stream_id, REQUEST_STREAM_URGENCY, 0, false);
             self.request_streams.insert(request_id, stream_id);
             self.request_stream_request_ids.insert(stream_id, request_id);
             self.begun_request_streams.insert(stream_id);
@@ -480,7 +481,7 @@ impl ControlChannel {
     pub(crate) fn record_request_stream_if_needed(&mut self, stream_id: u64, request_id: RequestId, t: &mut impl Transport) {
         if self.topology.and_then(|c| c.in_id()) != Some(stream_id) {
             // peer-opened, but carries our responses
-            t.set_stream_priority(stream_id, REQUEST_STREAM_URGENCY, false);
+            t.set_stream_priority(stream_id, REQUEST_STREAM_URGENCY, 0, false);
             self.request_streams.insert(request_id, stream_id);
             self.request_stream_request_ids.insert(stream_id, request_id);
         }

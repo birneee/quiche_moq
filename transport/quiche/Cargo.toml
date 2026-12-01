@@ -1,0 +1,33 @@
+# Its own workspace: web-transport-quiche needs boring 5 and upstream quiche, the main workspace has boring 4
+# and the quiche fork. Cargo allows one package per `links` value (boring-sys: "boringssl") per lockfile.
+[workspace]
+
+[package]
+name = "moq_quiche"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "MoQ over WebTransport on quiche and tokio"
+readme = "README.md"
+repository = "https://github.com/birneee/quiche_moq"
+keywords = ["moq", "quic", "media", "streaming", "webtransport"]
+
+[dependencies]
+moq_core_async = { path = "../../core/moq_core_async" }
+moq_web_transport = { path = "../web_transport", features = ["tokio"] }
+tokio = { version = "1", features = ["rt"] }
+url = "2.5.7"
+web-transport-quiche = "0.9"
+
+[dev-dependencies]
+env_logger = "0.11.8"
+moq_clock = { path = "../clock" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+
+[[example]]
+name = "quiche_time_server"
+path = "examples/time_server.rs"
+
+[[example]]
+name = "quiche_time_client"
+path = "examples/time_client.rs"

@@ -107,7 +107,7 @@ pub(super) fn cleanup_closed_conns(r: &mut Runner, now: Instant) {
             let had_subscriptions = !track.subscriptions.is_empty();
             let partial: Vec<Location> = track.subscriptions.iter()
                 .filter(|s| s.client_id == cid)
-                .flat_map(|s| s.in_progress.iter().map(|&(loc, _)| loc))
+                .flat_map(|s| s.intake.in_progress.iter().map(|&(loc, _)| loc))
                 .collect();
             track.subscriptions.retain(|s| s.client_id != cid);
             // a disconnected #race candidate must not be raced or promoted
@@ -235,7 +235,7 @@ pub(super) fn tick_connections(r: &mut Runner) {
             let Some(event) = conn.app_data.responses.file(event) else { continue };
             let handles = &mut conn.app_data.handles;
             match event {
-                Event::Request(IncomingRequest::RequestUpdate(r)) => answer_request_update(cid, &mut moq, ad, r),
+                Event::Request(IncomingRequest::RequestUpdate(r)) => answer_request_update(cid, &mut moq, handles, ad, r),
                 Event::Request(IncomingRequest::PublishNamespace(r)) => answer_publish_namespace(cid, &mut moq, ad, r, upstream),
                 Event::Request(IncomingRequest::Subscribe(r)) if upstream => reject_from_upstream(cid, &mut moq, r),
                 Event::Request(IncomingRequest::Subscribe(r)) => answer_subscribe(cid, &mut moq, handles, ad, r),

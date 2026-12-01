@@ -1,0 +1,20 @@
+[package]
+name = "moq_ffi"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+description = "C API of moq_core: a MoQ session over a transport implemented in C"
+readme = "README.md"
+repository.workspace = true
+keywords = ["moq", "quic", "media", "ffi"]
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+log = { workspace = true }
+moq_core = { workspace = true }
+
+[dev-dependencies]
+cbindgen = { version = "0.29", default-features = false }
+moq_core = { workspace = true, features = ["test-utils"] }

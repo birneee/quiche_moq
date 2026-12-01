@@ -25,7 +25,7 @@ pub struct Args {
     /// Listen for incoming QUIC connections on this port.
     /// - `#upstream`: fallback `--sub` source when no namespace announced yet;
     ///   announcements from here always accepted, no gating.
-    /// - `#native`: native QUIC sessions too (moqt://, needs `--setup-version` 15+);
+    /// - `#native`: native QUIC sessions too (moqt://, ALPN moq-00 until draft 14);
     ///   WebTransport sessions then start once the handshake completes, not in 0.5-RTT.
     #[arg(long, value_name = "PORT[#upstream&native]")]
     pub listen: Option<ListenArg>,
@@ -67,7 +67,7 @@ pub struct Args {
     ///     the namespace — pair with `--pub <NS>` for that.
     ///     max_cache_duration=N: MAX_CACHE_DURATION (draft-18 §12.3, ms) in
     ///     SUBSCRIBE_OK — relays must stop forwarding past that age.
-    ///     datagram: each Object in a datagram (draft-18 §11.3, drafts 14+),
+    ///     datagram: each Object in a datagram (draft-18 §11.3),
     ///     dropped if it doesn't fit one.
     ///   <namespace--*> / *
     ///     — auto-accept matching PUBLISH, dynamic per-track buffer, always
@@ -107,10 +107,12 @@ pub struct Args {
     /// `&multi`: subscribe via every known candidate at once, merged into
     /// one track buffer (multipath).
     ///
-    /// Format: <namespace--track>[#priority=N&delivery_timeout=N&rendezvous_timeout=N&filter=F&passive&multi&race[=M]]
+    /// Format: <namespace--track>[#priority=N&group_order=O&delivery_timeout=N&rendezvous_timeout=N&filter=F&passive&multi&race[=M]]
     /// Parameters:
     ///   priority=N          SUBSCRIBE subscriber_priority (0=highest,
     ///                       255=lowest, default 128)
+    ///   group_order=O       which groups come first when several are ready:
+    ///                       ascending or descending, default the publisher's
     ///   delivery_timeout=N  SUBSCRIBE delivery_timeout, ms
     ///   rendezvous_timeout=N  how long a relay may hold the SUBSCRIBE for a
     ///                       publisher, ms (draft 17 on)
@@ -122,8 +124,10 @@ pub struct Args {
     ///                       (default), or M = keep/switch probe instead
     ///
     /// <namespace--*> / `*` also accepted — dynamic per-track buffer,
-    /// implicitly passive, no parameters (including `&multi`; own separate
-    /// single-candidate selection).
+    /// implicitly passive: SUBSCRIBEs for matching tracks are relayed, to
+    /// one publisher that announced their namespace. The only parameter is
+    /// `multi`: to every such publisher, all forwarding, as
+    /// draft-ietf-moq-transport-19 §9.3 asks of a relay.
     ///
     /// Examples: --sub tos--video
     ///           --sub tos--video#priority=0
@@ -140,25 +144,19 @@ pub struct Args {
     /// Drain a concrete track's local object cache to a file, independent of
     /// whether it's also `--sub`scribed. Default (no `#file=`): write stdout.
     ///
-    /// Format: <namespace--track>[#file=FILE&format=F&delimiter=BYTE]
+    /// Format: <namespace--track>[#file=FILE&format=F&delimiter=BYTE&max_jitter=MS]
     /// format: auto (default, detected from file extension), raw, fmp4, lines.
+    /// max_jitter: wait up to MS for an object that may still arrive before the next one, by LOC
+    /// timestamps or else arrival, not for what is known not to exist. Without, an object arriving
+    /// after a later one was written is dropped.
     ///
     /// Examples: --out tos--video#file=/tmp/out.mp4
-    ///           --out tos--video
-    #[arg(long = "out", value_name = "NS--TRACK[#file=FILE&format=F&delimiter=BYTE]")]
+    ///           --out tos--video#max_jitter=200
+    #[arg(long = "out", value_name = "NS--TRACK[#file=FILE&format=F&delimiter=BYTE&max_jitter=MS]")]
     pub out: Vec<OutArg>,
 
-    /// Maximum number of cached objects per track.
-    #[arg(long, default_value_t = 16)]
-    pub cache_depth: usize,
-
-    /// Maximum object payload size in bytes.
-    #[arg(long, default_value_t = 1_048_576)]
-    pub cache_max_obj: usize,
-
-    /// Expected average object payload size in bytes.
-    #[arg(long, default_value_t = 65_536)]
-    pub cache_avg_obj: usize,
+    #[command(flatten)]
+    pub cache: CacheArgs,
 
     /// QUIC idle timeout in milliseconds.
     #[arg(long, default_value_t = 30_000)]
@@ -494,6 +492,33 @@ pub struct QuicSettings {
     pub max_streams_bidi: Option<u64>,
 }
 
+/// The object cache of each track.
+#[derive(clap::Args, Debug, Clone, Copy)]
+pub struct CacheArgs {
+    /// Maximum number of cached objects per track.
+    #[arg(long = "cache-depth", default_value_t = 16)]
+    pub depth: usize,
+
+    /// Maximum object payload size in bytes.
+    #[arg(long = "cache-max-obj", default_value_t = 1_048_576)]
+    pub max_obj: usize,
+
+    /// Expected average object payload size in bytes.
+    #[arg(long = "cache-avg-obj", default_value_t = 65_536)]
+    pub avg_obj: usize,
+
+    /// Payload bytes per track kept allocated from the start, at most what the cache may hold: up to there it
+    /// allocates nothing while it runs.
+    #[arg(long = "cache-reserve", default_value_t = 0)]
+    pub reserve: usize,
+}
+
+impl Default for CacheArgs {
+    fn default() -> Self {
+        Args::default().cache
+    }
+}
+
 impl Default for Args {
     /// Matches clap's own parsing of zero arguments — a single source of
     /// truth instead of duplicating every `default_value_t` by hand. Forces
@@ -783,8 +808,8 @@ pub struct SubArg {
     /// SUBSCRIBE immediately. Always `true` for a wildcard pattern.
     pub passive: bool,
     /// Subscribe via every currently-known candidate connection (namespace
-    /// announcers and `#upstream` connections) instead of just one. Only
-    /// meaningful for a concrete pattern.
+    /// announcers and `#upstream` connections) instead of just one. For a
+    /// wildcard pattern: relay via every publisher that announced the namespace.
     pub multi: bool,
     /// Subscribe via one candidate at a time (the leader), with the others
     /// kept at Forward=0. A `race-probe` signal starts an election, decided
@@ -838,6 +863,14 @@ impl FromStr for SubArg {
                     options.priority = v.parse::<u8>()
                         .map_err(|_| format!("invalid priority {v:?}: expected an integer 0-255"))?;
                 }
+                "group_order" => {
+                    options_given = true;
+                    options.group_order = Some(match require_value(key, value)? {
+                        "ascending" => moq_wire::GroupOrder::Ascending,
+                        "descending" => moq_wire::GroupOrder::Descending,
+                        v => return Err(format!("invalid group_order {v:?}: expected ascending or descending")),
+                    });
+                }
                 "delivery_timeout" => {
                     let v = require_value(key, value)?;
                     options_given = true;
@@ -865,7 +898,7 @@ impl FromStr for SubArg {
                         Some(v) => return Err(format!("invalid race mode {v:?}: expected keep or switch (or no value)")),
                     };
                 }
-                _ => return Err(format!("unknown parameter `{key}` (expected: priority, delivery_timeout, rendezvous_timeout, filter, passive, multi, race[=keep|switch])")),
+                _ => return Err(format!("unknown parameter `{key}` (expected: priority, group_order, delivery_timeout, rendezvous_timeout, filter, passive, multi, race[=keep|switch])")),
             }
         }
         if multi && race {
@@ -873,8 +906,8 @@ impl FromStr for SubArg {
         }
         let track: TrackPattern = rest.parse()?;
         if track.is_wildcard() {
-            if options_given || multi || race {
-                return Err("wildcard patterns don't support #priority=/#delivery_timeout=/#rendezvous_timeout=/#filter=/#multi/#race".into());
+            if options_given || race {
+                return Err("wildcard patterns don't support #priority=/#group_order=/#delivery_timeout=/#rendezvous_timeout=/#filter=/#race".into());
             }
             passive = true;
         }
@@ -899,6 +932,8 @@ pub struct OutArg {
     pub file: Option<PathBuf>,
     /// Output format and delimiter. Default: `OutputKind::Auto { delimiter: b'\n' }`.
     pub output_kind: OutputKind,
+    /// `#max_jitter=MS`: how long an object waits for earlier ones that may still arrive, `None` not at all.
+    pub max_jitter: Option<std::time::Duration>,
 }
 
 impl FromStr for OutArg {
@@ -909,12 +944,17 @@ impl FromStr for OutArg {
         let mut file = None;
         let mut format = "auto";
         let mut delimiter = b'\n';
+        let mut max_jitter = None;
         for (key, value) in params.iter() {
             match key {
                 "file" => file = Some(PathBuf::from(require_value(key, value)?)),
+                "max_jitter" => {
+                    let ms: u64 = require_value(key, value)?.parse().map_err(|e| format!("max_jitter: {e}"))?;
+                    max_jitter = Some(std::time::Duration::from_millis(ms));
+                }
                 "format" => format = require_value(key, value)?,
                 "delimiter" => delimiter = parse_delimiter(require_value(key, value)?)?,
-                _ => return Err(format!("unknown parameter `{key}` (expected: file, format, delimiter)")),
+                _ => return Err(format!("unknown parameter `{key}` (expected: file, format, delimiter, max_jitter)")),
             }
         }
         let output_kind = match format {
@@ -927,7 +967,7 @@ impl FromStr for OutArg {
         if matches!(output_kind, OutputKind::Raw | OutputKind::FMp4 { .. }) && delimiter != b'\n' {
             return Err(format!("delimiter has no effect with format={format:?}"));
         }
-        Ok(Self { track: head.parse()?, file, output_kind })
+        Ok(Self { track: head.parse()?, file, output_kind, max_jitter })
     }
 }
 
@@ -979,6 +1019,14 @@ mod tests {
     }
 
     #[test]
+    fn sub_arg_with_group_order() {
+        let arg: SubArg = "tos--video#group_order=descending".parse().unwrap();
+        assert_eq!(arg.options.group_order, Some(moq_wire::GroupOrder::Descending));
+        assert_eq!("tos--video".parse::<SubArg>().unwrap().options.group_order, None);
+        assert!("tos--video#group_order=sideways".parse::<SubArg>().is_err());
+    }
+
+    #[test]
     fn sub_arg_with_priority() {
         let arg: SubArg = "tos--video#priority=5".parse().unwrap();
         assert_eq!(arg.track.as_exact().unwrap().to_string(), "tos--video");
@@ -1021,11 +1069,13 @@ mod tests {
     }
 
     #[test]
-    fn sub_arg_wildcard_rejects_multi() {
-        let result: Result<SubArg, _> = "tos--*#multi".parse();
-        assert!(result.is_err());
-        let result: Result<SubArg, _> = "*#multi".parse();
-        assert!(result.is_err());
+    fn sub_arg_wildcard_with_multi() {
+        for (pattern, multi) in [("tos--*#multi", true), ("*#multi", true), ("*", false)] {
+            let arg: SubArg = pattern.parse().unwrap();
+            assert!(arg.track.is_wildcard() && arg.passive);
+            assert_eq!(arg.multi, multi);
+        }
+        assert!("*#race".parse::<SubArg>().is_err());
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use crate::prelude::*;
 use crate::bytes::{FromBytes, ToBytes};
 use crate::error::{Error, Result};
-use crate::{Mode, Reader, TrackAlias, Version, Writer, DEFAULT_PUBLISHER_PRIORITY};
+use crate::{Mode, Reader, TrackAlias, Version, Writer};
 
 /// How a subgroup header gives the Subgroup ID.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -102,12 +102,13 @@ pub struct SubgroupHeader {
     group_id: u64,
     /// `None` until the first object for [`SubgroupIdMode::FirstObjectId`]
     subgroup_id: Option<u64>,
-    publisher_priority: u8,
+    /// `None` for the default of the track
+    publisher_priority: Option<u8>,
 }
 
 impl SubgroupHeader {
     pub fn new(track_alias: TrackAlias, group_id: u64, subgroup_id: u64, version: Version) -> Self {
-        Self { ty: SubgroupType::new(version), track_alias, group_id, subgroup_id: Some(subgroup_id), publisher_priority: 0 }
+        Self { ty: SubgroupType::new(version), track_alias, group_id, subgroup_id: Some(subgroup_id), publisher_priority: Some(0) }
     }
 
     pub fn with_first_object(mut self, first_object: bool) -> Self {
@@ -116,7 +117,7 @@ impl SubgroupHeader {
     }
 
     pub fn with_publisher_priority(mut self, publisher_priority: u8) -> Self {
-        self.publisher_priority = publisher_priority;
+        self.publisher_priority = Some(publisher_priority);
         self
     }
 
@@ -149,7 +150,8 @@ impl SubgroupHeader {
         self.subgroup_id
     }
 
-    pub fn publisher_priority(&self) -> u8 {
+    /// `None`: the track's DEFAULT_PUBLISHER_PRIORITY (draft-ietf-moq-transport-19 §12.4)
+    pub fn publisher_priority(&self) -> Option<u8> {
         self.publisher_priority
     }
 }
@@ -164,8 +166,7 @@ impl FromBytes for SubgroupHeader {
             SubgroupIdMode::Zero => Some(0),
             SubgroupIdMode::FirstObjectId => None,
         };
-        // TODO take the priority the publisher announced for the track
-        let publisher_priority = if ty.default_priority { DEFAULT_PUBLISHER_PRIORITY } else { b.u8()? };
+        let publisher_priority = if ty.default_priority { None } else { Some(b.u8()?) };
         Ok(Self { ty, track_alias, group_id, subgroup_id, publisher_priority })
     }
 }
@@ -180,7 +181,7 @@ impl ToBytes for SubgroupHeader {
             b.varint(id)?;
         }
         if !self.ty.default_priority {
-            b.u8(self.publisher_priority);
+            b.u8(self.publisher_priority.ok_or(Error::Unencodable("a Publisher Priority that is the track's default"))?);
         }
         Ok(())
     }
@@ -262,6 +263,7 @@ mod test {
         let subgroup = SubgroupHeader::from_bytes(&mut o, version).unwrap();
         assert_eq!(o.consumed(), 4);
         assert_eq!(subgroup.subgroup_id(), Some(3));
+        assert_eq!(subgroup.publisher_priority(), None);
         assert_eq!(to_vec(&subgroup, version).unwrap(), bytes[..4]);
     }
 }

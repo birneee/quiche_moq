@@ -23,7 +23,7 @@ fn keepalive_pings_keep_idle_connection_open() {
 
     let (listen_thread, listen_stop) = node::run_stoppable(listen_args);
     let (connect_thread, connect_stop) = node::run_stoppable(connect_args);
-    std::thread::sleep(Duration::from_millis(200)); // let the session establish
+    connect_stop.wait_sessions(1);
 
     // Wait well past the idle timeout with no application data flowing.
     std::thread::sleep(Duration::from_millis(1000));
@@ -94,6 +94,7 @@ fn run_version_case(listen: impl FnOnce(&mut Args), connect: impl FnOnce(&mut Ar
 
     let (listen_thread, listen_stop) = node::run_stoppable(listen_args);
     let (connect_thread, connect_stop) = node::run_stoppable(connect_args);
+    // not a wait for the session: with mismatched versions it never comes up
     std::thread::sleep(Duration::from_millis(200));
 
     write_and_close(pub_w, TEST_LINES);

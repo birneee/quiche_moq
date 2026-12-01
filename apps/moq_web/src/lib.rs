@@ -1,9 +1,10 @@
+//! Browser MoQ subscriber on WebTransport and WebCodecs.
+#![cfg(target_family = "wasm")]
+
 mod audio;
 mod decode;
 mod mp4;
 mod session;
-mod transport;
-mod util;
 mod video;
 
 pub use session::{MoqSession, MoqTrack};

@@ -32,8 +32,8 @@ fn free_udp_port() -> u16 {
     }
 }
 
-// TODO relays, multi-source subscribers and handshake-only tests still sleep a
-//  fixed time, wait on `NodeStatus` there too
+// TODO the remaining sleeps wait for delivery, a timer or a session that must not come up; wait on the output
+//  or `NodeStatus` where they wait for delivery
 
 /// An OS pipe, used as publisher input so MIO fires READABLE events (a plain
 /// in-memory buffer wouldn't wake the event loop).
@@ -81,7 +81,7 @@ fn sub_arg_multi(track: &NamespaceTrackname) -> SubArg {
 
 /// A `--out` entry draining `track`'s cache to `file`, the common case.
 fn out_arg(track: &NamespaceTrackname, file: std::path::PathBuf) -> OutArg {
-    OutArg { track: track.clone(), file: Some(file), output_kind: crate::file_output::OutputKind::auto(b'\n') }
+    OutArg { track: track.clone(), file: Some(file), output_kind: crate::file_output::OutputKind::auto(b'\n'), max_jitter: None }
 }
 
 /// A passive `--pub` entry (standby track buffer, fed via a companion `--in`).

@@ -22,9 +22,15 @@ pub struct SubscribeOkMessage {
 
 impl SubscribeOkMessage {
     /// Accepting `request_id` as `track_alias`, the subscriber's from SUBSCRIBE until draft 11, the publisher's after.
-    pub fn new(request_id: RequestId, track_alias: TrackAlias, largest_location: Option<Location>, max_cache_duration: Option<u64>) -> Self {
-        let track_properties = max_cache_duration.map(|ms| KeyValuePair::Varint(MAX_CACHE_DURATION, ms)).into_iter().collect();
+    pub fn new(request_id: RequestId, track_alias: TrackAlias, largest_location: Option<Location>, track_properties: KeyValuePairs) -> Self {
         Self { request_id, track_alias, expires: 0, largest_location, track_properties }
+    }
+
+    /// With the publisher's Group Order, DEFAULT_PUBLISHER_GROUP_ORDER. Until draft 14 a field of the message: the
+    /// order the subscription is delivered in (draft-ietf-moq-transport-14 §9.8).
+    pub fn in_group_order(mut self, order: GroupOrder) -> Self {
+        self.track_properties.insert(KeyValuePair::Varint(DEFAULT_PUBLISHER_GROUP_ORDER, order.into()));
+        self
     }
 
     pub fn request_id(&self) -> RequestId {

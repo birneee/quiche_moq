@@ -1,8 +1,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 extern crate alloc;
-#[cfg(test)]
-#[macro_use]
+#[cfg(any(test, feature = "std"))]
+#[cfg_attr(test, macro_use)]
 extern crate std;
 
 /// What std's prelude adds over core's.
@@ -11,6 +11,7 @@ mod prelude {
     pub(crate) use alloc::{borrow::ToOwned, boxed::Box, format, string::{String, ToString}, vec, vec::Vec};
 }
 
+mod authorization;
 mod codes;
 mod ids;
 mod key_value_pair;
@@ -18,6 +19,7 @@ mod key_value_pairs;
 mod message_parameters;
 pub mod property;
 pub mod location;
+pub mod time;
 mod setup_options;
 pub mod object;
 pub mod subgroup;
@@ -42,6 +44,7 @@ pub use moq_wire_primitives::{DecodeError, EncodeError, Frame, Mode, Reader, Str
 pub use bytes::ToBytes;
 pub use key_value_pair::{BytesKey, KeyValuePair, VarintKey};
 pub use key_value_pairs::KeyValuePairs;
+pub use authorization::AuthorizationToken;
 pub use error::Error;
 pub use error::Result;
 pub use group_order::GroupOrder;
@@ -58,6 +61,7 @@ pub use control_message::subscribe::LocationFilter;
 
 pub use codes::{PublishDoneStatus, RequestErrorCode, ResetCode, SessionCloseCode};
 pub use ids::{RequestId, TrackAlias};
+pub use time::Timestamp;
 
 /// Ascending, so the last one both sides support is the newest.
 pub const SUPPORTED_MOQ_VERSIONS: &[Version] = &[

@@ -3,14 +3,13 @@ members = [
     "quiche/http_capsule",
     "core/moq_core",
     "core/moq_core_async",
-    "moq_tokio",
     "apps/moq_cli",
     "core/moq_loc",
     "core/moq_object_cache",
-    "moq_pacing",
+    "core/moq_session",
+    "core/moq_playback",
     "quiche/quiche_h3_utils",
     "quiche/quiche_moq",
-    "quiche/quiche_moq/examples/*",
     "apps/moq_web",
     "quiche/quiche_moq_webtransport_helper",
     "core/moq_wire",
@@ -19,7 +18,19 @@ members = [
     "quiche/quiche_webtransport",
     "core/short_buf",
     "quiche/quiche_endpoint_utils",
+    "transport/web_transport",
+    "transport/clock",
+    "transport/quinn",
+    "transport/compio",
+    "bindings/c",
+    "transport/noq",
+    "transport/iroh",
+    "transport/qmux",
+    "transport/wasm",
+    "bindings/uniffi",
+    "bindings/node",
 ]
+exclude = ["transport/quiche"]
 resolver = "2"
 
 [workspace.package]
@@ -33,7 +44,6 @@ clap = { version = "4.5.46", features = ["derive", "env"] }
 env_logger = "0.11.8"
 log = "0.4.28"
 mio = "1.0"
-mp4 = "0.14.0"
 octets = "0.3"
 quiche = { version = "0.29"}
 qlog = { version = "0.18" }
@@ -59,15 +69,22 @@ quiche_moq_webtransport_helper = { path = "quiche/quiche_moq_webtransport_helper
 http_capsule = { path = "quiche/http_capsule", version = "0.1.0" }
 quiche_endpoint_utils = { path = "quiche/quiche_endpoint_utils" }
 moq_object_cache = { path = "core/moq_object_cache", version = "0.1.0" }
-moq_pacing = { path = "moq_pacing", version = "0.1.0" }
+moq_session = { path = "core/moq_session", version = "0.1.0" }
+moq_playback = { path = "core/moq_playback", version = "0.1.0" }
 moq_loc = { path = "core/moq_loc", version = "0.1.0" }
 moq_core = { path = "core/moq_core", version = "0.1.0" }
 moq_core_async = { path = "core/moq_core_async", version = "0.1.0" }
 tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
-# git, not path: must resolve to the same quiche checkout as the patch
-# below, or its own `quiche = { workspace = true }` pulls a second, distinct
-# instance and `Connection<F>` types stop unifying across crates.
-tokio-quiche = { git = "https://github.com/birneee/quiche.git", branch = "moq-combined" }
+bytes = "1"
+futures = "0.3"
+rustls-pki-types = "1"
+sha2 = "0.10"
+web-transport-trait = "0.5"
+web-transport-quinn = "0.14"
+moq_web_transport = { path = "transport/web_transport", version = "0.1.0" }
+moq_clock = { path = "transport/clock" }
+moq_quinn = { path = "transport/quinn", version = "0.1.0" }
+moq_wasm = { path = "transport/wasm", version = "0.1.0" }
 
 [patch.crates-io]
 # birneee/quiche fork, branch moq-combined. quiche_moq depends on
@@ -75,3 +92,9 @@ tokio-quiche = { git = "https://github.com/birneee/quiche.git", branch = "moq-co
 quiche = { git = "https://github.com/birneee/quiche.git", branch = "moq-combined" }
 octets = { git = "https://github.com/birneee/quiche.git", branch = "moq-combined" }
 qlog = { git = "https://github.com/birneee/quiche.git", branch = "moq-combined" }
+
+# codecs are too slow for real time unoptimized
+[profile.dev.package.openh264-sys2]
+opt-level = 3
+[profile.dev.package.opusic-sys]
+opt-level = 3

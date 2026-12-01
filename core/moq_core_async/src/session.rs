@@ -1,17 +1,17 @@
 use std::collections::VecDeque;
 
+use futures::future::select;
+use futures_timer::Delay;
+
 use moq_core::session::MoqTransportSession;
 use moq_core::{Event, IncomingRequest, Timestamp};
-use moq_core::SubscribeOptions;
-use moq_core::wire::{NamespaceTrackname, TrackAlias};
-use moq_core::{Config, DropQueue, Error, Subscription};
+use moq_core::{Config, Error};
 
 use crate::notify::Notify;
 use crate::transport::AsyncTransport;
 
-/// `moq_core::MoqTransportSession` driven by `async fn`s, e.g.
-/// `session.run_once().await`. One call at a time, for several in flight
-/// use [`crate::AsyncMoqSessionActor`]/[`crate::AsyncMoqSessionHandle`].
+/// `moq_core::MoqTransportSession` and its transport, one cycle at a time: what the driver of
+/// [`crate::MoqSession`] runs.
 pub struct AsyncMoqSession<T: AsyncTransport> {
     session: MoqTransportSession<T::DropQueue>,
     t: T,
@@ -21,23 +21,21 @@ pub struct AsyncMoqSession<T: AsyncTransport> {
 }
 
 impl<T: AsyncTransport> AsyncMoqSession<T> {
-    /// `wake` must be the same `Notify` the transport's background I/O tasks
-    /// (readers, writers) were constructed with — this doesn't create its
-    /// own, since `t` is typically already wired to one before it gets here
-    /// (e.g. `BrowserWebTransport::new` takes a `Notify` its reader/writer
-    /// tasks capture, before the session that wraps it exists).
-    pub fn connect(mut t: T, config: Config, wake: Notify) -> Result<Self, Error> {
+    pub fn connect(mut t: T, config: Config) -> Result<Self, Error> {
         let session = MoqTransportSession::connect(&mut t, config)?;
-        Ok(Self::new(session, t, wake))
+        Ok(Self::new(session, t))
     }
 
-    pub fn accept(t: T, config: Config, wake: Notify) -> Result<Self, Error> {
+    pub fn accept(t: T, config: Config) -> Result<Self, Error> {
         let session = MoqTransportSession::accept(config)?;
-        Ok(Self::new(session, t, wake))
+        Ok(Self::new(session, t))
     }
 
     /// Dropped requests and handles wake the session to resolve them.
-    fn new(session: MoqTransportSession<T::DropQueue>, t: T, wake: Notify) -> Self {
+    fn new(session: MoqTransportSession<T::DropQueue>, t: T) -> Self {
+        let wake = t.notifier();
+        // the first cycle flushes the setup and polls the transport
+        wake.notify();
         session.set_drop_waker(wake.waker());
         Self { session, t, wake, events: VecDeque::new() }
     }
@@ -62,9 +60,17 @@ impl<T: AsyncTransport> AsyncMoqSession<T> {
         &mut self.t
     }
 
-    /// Waits for `notify()`.
+    /// Waits for `notify()`, or until the session acts on a timeout: an expired subgroup, PUBLISH_DONE, padding.
     pub async fn wait_for_wake(&mut self) {
-        self.wake.notified().await;
+        self.wait_for_wake_or(None).await
+    }
+
+    /// [`Self::wait_for_wake`], at most until `deadline`: a timeout of the caller.
+    pub async fn wait_for_wake_or(&mut self, deadline: Option<Timestamp>) {
+        match self.session.timeout_at().into_iter().chain(deadline).min() {
+            Some(at) => drop(select(Box::pin(self.wake.notified()), Delay::new(at.saturating_duration_since(Timestamp::now()))).await),
+            None => self.wake.notified().await,
+        }
     }
 
     /// Calls `handle()`; application work follows, then `end_handle()`
@@ -99,15 +105,6 @@ impl<T: AsyncTransport> AsyncMoqSession<T> {
         self.end_handle().await
     }
 
-    /// Sends SUBSCRIBE without waiting for a response.
-    pub fn subscribe_request(
-        &mut self,
-        namespace_trackname: &NamespaceTrackname,
-        options: SubscribeOptions,
-    ) -> Result<moq_core::Subscription<T::DropQueue>, Error> {
-        self.session.subscribe(namespace_trackname, options, &mut self.t)
-    }
-
     /// Simultaneous mutable access to the session and transport, for
     /// operations `AsyncMoqSession` doesn't wrap directly (e.g. reading
     /// track data via `MoqTransportSession::read_obj_hdr`/`read_obj_pld`,
@@ -115,20 +112,4 @@ impl<T: AsyncTransport> AsyncMoqSession<T> {
     pub fn parts_mut(&mut self) -> (&mut MoqTransportSession<T::DropQueue>, &mut T) {
         (&mut self.session, &mut self.t)
     }
-}
-
-#[derive(Debug)]
-pub enum SubscribeError {
-    Session(Error),
-    Rejected(moq_core::RequestFailure),
-    /// The session ended before a response arrived.
-    SessionEnded,
-}
-
-/// An accepted SUBSCRIBE, dropping `subscription` unsubscribes.
-#[derive(Debug)]
-pub struct Subscribed<Q: DropQueue> {
-    pub subscription: Subscription<Q>,
-    /// Identifies the track's objects, see `MoqTransportSession::readable`.
-    pub track_alias: TrackAlias,
 }

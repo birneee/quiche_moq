@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use quiche_moq::{Announcement, Event, FetchOk, NamespaceSubscription, Publication, RequestFailure, Subscription, TracksSubscription};
-use quiche_moq::wire::control_message::{PublishOkMessage, SubscribeOkMessage};
+use quiche_moq::wire::control_message::{PublishOkMessage, SubscribeOkMessage, SubscriptionDefaults};
+use quiche_moq::wire::GroupOrder;
 use quiche_moq::wire::{Location, Namespace, NamespaceTrackname, NamespaceTuple, RequestId, TrackAlias};
 use quiche_moq_webtransport_helper::MoqWebTransportHelper;
 use quiche_utils::keepalive_handler::KeepaliveHandler;
@@ -73,6 +74,10 @@ pub(crate) struct NamespaceSubscriber {
 pub(crate) struct TracksSubscriber {
     pub(crate) prefix: NamespaceTuple,
     pub(crate) forward: bool,
+    /// the PUBLISHes' group order, `None` for the track's
+    pub(crate) group_order: Option<GroupOrder>,
+    /// the subscriptions its PUBLISHes begin with (draft-ietf-moq-transport-19 §10.19.1)
+    pub(crate) defaults: SubscriptionDefaults,
     pub(crate) handle: TracksSubscription,
     pub(crate) published: HashMap<NamespaceTrackname, Option<RequestId>>,
 }
@@ -100,6 +105,8 @@ enum Response {
     Error(RequestFailure),
 }
 
+// a response `take` does not want goes back into the map
+#[allow(clippy::result_large_err)]
 impl Responses {
     /// Files a response, hands back any other event.
     pub(crate) fn file(&mut self, event: Event) -> Option<Event> {
@@ -107,7 +114,7 @@ impl Responses {
             Event::SubscribeOk { request_id, track_alias, message } => (request_id, Response::SubscribeOk(track_alias, message)),
             Event::PublishOk { request_id, message } => (request_id, Response::PublishOk(message)),
             Event::RequestUpdateOk { request_id, largest_location } => (request_id, Response::RequestUpdateOk(largest_location)),
-            Event::FetchOk { request_id, end_of_track, end_location } => (request_id, Response::FetchOk(FetchOk { end_of_track, end_location })),
+            Event::FetchOk { request_id, end_of_track, end_location, group_order } => (request_id, Response::FetchOk(FetchOk { end_of_track, end_location, group_order })),
             Event::RequestFailed { request_id, failure } => (request_id, Response::Error(failure)),
             event => return Some(event),
         };

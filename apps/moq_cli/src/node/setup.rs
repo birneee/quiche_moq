@@ -48,7 +48,7 @@ pub(super) fn setup_from_args(args: &Args) -> ArgSetup {
                     continue;
                 };
                 local_tracks.entry(nt.clone())
-                    .or_insert_with(|| LocalTrack::new(args.cache_depth, args.cache_max_obj, args.cache_avg_obj, pa.max_cache_duration))
+                    .or_insert_with(|| LocalTrack::new(args.cache, pa.max_cache_duration))
                     .datagram |= pa.datagram;
                 if !pa.passive { active_pub_tracks.push(nt.clone()); }
             }
@@ -59,7 +59,7 @@ pub(super) fn setup_from_args(args: &Args) -> ArgSetup {
     // whether it's also --pub'd. No #file= means stdin.
     for ia in &args.r#in {
         local_tracks.entry(ia.track.clone())
-            .or_insert_with(|| LocalTrack::new(args.cache_depth, args.cache_max_obj, args.cache_avg_obj, None));
+            .or_insert_with(|| LocalTrack::new(args.cache, None));
         let path = ia.file.as_deref().unwrap_or(std::path::Path::new("-"));
         let file = open_input(path);
         let fd = file.as_raw_fd();
@@ -83,12 +83,12 @@ pub(super) fn setup_from_args(args: &Args) -> ArgSetup {
     let mut file_output_fds: Vec<RawFd> = Vec::new();
     for oa in &args.out {
         let track = local_tracks.entry(oa.track.clone())
-            .or_insert_with(|| LocalTrack::new(args.cache_depth, args.cache_max_obj, args.cache_avg_obj, None));
+            .or_insert_with(|| LocalTrack::new(args.cache, None));
         let path = oa.file.as_deref().unwrap_or(std::path::Path::new("-"));
         let file = open_output(path);
         let fd = file.as_raw_fd();
         if is_pollable(&file, Interest::WRITABLE) { file_output_fds.push(fd); }
-        track.file_outputs.push(FileOutputState::new(file, oa.output_kind.clone()));
+        track.file_outputs.push(FileOutputState::new(file, oa.output_kind.clone(), oa.max_jitter));
     }
     ArgSetup {
         local_tracks, local_namespaces, active_pub_tracks, file_inputs, file_input_fds, file_output_fds,
@@ -134,10 +134,9 @@ pub(super) fn build_runner(args: &Args) -> Runner {
         AppData {
             pub_passive_wildcards,
             sub_passive_wildcards,
+            sub_multi_wildcards: args.subscribe.iter().filter(|sub| sub.multi && sub.track.is_wildcard()).map(|sub| sub.track.clone()).collect(),
             relay_namespace: args.relay_namespace.clone(),
-            cache_depth: args.cache_depth,
-            cache_max_obj: args.cache_max_obj,
-            cache_avg_obj: args.cache_avg_obj,
+            cache: args.cache,
             local_tracks,
             local_namespaces,
             file_inputs,
@@ -418,13 +417,33 @@ pub struct StopHandle {
 
 #[cfg(test)]
 impl StopHandle {
-    /// Waits until the node's subscription to `track` is accepted.
-    pub fn wait_subscribed(&self, track: &NamespaceTrackname) {
+    /// Waits up to 5 s until the node's status is `done`.
+    fn wait(&self, what: impl std::fmt::Display, done: impl Fn(&super::NodeStatus) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !self.status.lock().unwrap().subscribed.contains(track) {
-            assert!(Instant::now() < deadline, "no subscription to {track} within 5s");
+        while !done(&self.status.lock().unwrap()) {
+            assert!(Instant::now() < deadline, "no {what} within 5s");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// Waits until the node's subscription to `track` is accepted.
+    pub fn wait_subscribed(&self, track: &NamespaceTrackname) {
+        self.wait(format_args!("subscription to {track}"), |status| status.subscribed.contains(track));
+    }
+
+    /// Waits until `sessions` MoQ sessions of the node are set up.
+    pub fn wait_sessions(&self, sessions: usize) {
+        self.wait(format_args!("{sessions} sessions"), |status| status.sessions >= sessions);
+    }
+
+    /// Whether the node accepted `namespace` from a peer.
+    pub fn has_namespace(&self, namespace: &Namespace) -> bool {
+        self.status.lock().unwrap().namespaces.contains(namespace)
+    }
+
+    /// Waits until a peer announced `namespace` to the node.
+    pub fn wait_namespace(&self, namespace: &Namespace) {
+        self.wait(format_args!("namespace {namespace}"), |status| status.namespaces.contains(namespace));
     }
 }
 
@@ -458,8 +477,7 @@ pub(super) fn on_file_event(endpoint: &mut Endpoint<ConnAppData, AppData>, fd: &
     let Some(idx) = ad.file_inputs.iter().position(|i| i.file.as_raw_fd() == *fd) else {
         // Writable event on an output fd — drain buffers
         for track in ad.local_tracks.values_mut() {
-            let cache = &track.cache;
-            for out in &mut track.file_outputs { out.drain(cache); }
+            track.drain_outputs();
         }
         return;
     };

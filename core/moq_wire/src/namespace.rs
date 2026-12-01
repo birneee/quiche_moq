@@ -93,6 +93,11 @@ impl NamespaceTuple {
         &self.0
     }
 
+    /// The namespace of these fields followed by `suffix`'s.
+    pub fn join(&self, suffix: &NamespaceTuple) -> Result<Namespace> {
+        Namespace::new([self.fields(), suffix.fields()].concat())
+    }
+
     /// Whether the fields of one begin the other's: SUBSCRIBE_NAMESPACEs sharing one overlap (§10.18).
     pub fn overlaps(&self, other: &NamespaceTuple) -> bool {
         self.0.starts_with(&other.0) || other.0.starts_with(&self.0)
