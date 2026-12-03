@@ -3,7 +3,8 @@
 use alloc::vec::Vec;
 
 use moq_core::Timestamp;
-use moq_core::wire::{KeyValuePairs, Location, DEFAULT_PUBLISHER_PRIORITY};
+use moq_core::wire::property::PRIOR_GROUP_ID_GAP;
+use moq_core::wire::{KeyValuePair, KeyValuePairs, Location, DEFAULT_PUBLISHER_PRIORITY};
 use moq_object_cache::{BeginError, NewObject, ObjectCache};
 
 /// What an object produced carries beyond its payload.
@@ -34,11 +35,13 @@ pub struct Producer {
     next: Location,
     /// The last object of each Subgroup's stream in the current Group, by Subgroup ID: datagrams have none.
     last: Vec<(u64, Location)>,
+    /// Groups left out right before the current one, told by its first object
+    gap: u64,
 }
 
 impl Default for Producer {
     fn default() -> Self {
-        Self { next: Location { group: 0, object: 0 }, last: Vec::new() }
+        Self { next: Location { group: 0, object: 0 }, last: Vec::new(), gap: 0 }
     }
 }
 
@@ -55,8 +58,11 @@ impl Producer {
     /// The next object of the current Group, complete: where it is. Evicts the oldest objects for it, see
     /// `ObjectCache::begin`.
     pub fn push(&mut self, cache: &mut ObjectCache, payload: &[u8], produced: Produced) -> Result<Location, BeginError> {
-        let Produced { subgroup_id, publisher_priority, properties, received_at, datagram } = produced;
+        let Produced { subgroup_id, publisher_priority, mut properties, received_at, datagram } = produced;
         let location = self.next;
+        if location.object == 0 && self.gap > 0 {
+            properties.insert(KeyValuePair::Varint(PRIOR_GROUP_ID_GAP, self.gap));
+        }
         cache.begin(NewObject { location, subgroup_id, publisher_priority, end_of_subgroup: false, datagram, properties, payload_len: payload.len(), received_at })?;
         let mut object = cache.find_mut(location).expect("the object begun");
         object.unfilled().copy_from_slice(payload);
@@ -69,6 +75,7 @@ impl Producer {
             }
         }
         self.next.object += 1;
+        self.gap = 0;
         Ok(location)
     }
 
@@ -82,6 +89,18 @@ impl Producer {
         }
         cache.mark_end_of_group(Location { group: self.next.group, object });
         self.next = Location { group: self.next.group + 1, object: 0 };
+    }
+
+    /// Ends the current Group and goes on with `group`, the Groups before it left out, e.g. for tracks whose Groups
+    /// begin together under the same IDs, also when one of them has no objects for some. The first object of
+    /// `group` tells the gap (draft-ietf-moq-transport-19 §12.8). Never goes back: an earlier `group` is the next
+    /// one the producer starts anyway.
+    pub fn start_group(&mut self, cache: &mut ObjectCache, group: u64) {
+        self.end_group(cache);
+        if let Some(gap) = group.checked_sub(self.next.group).filter(|&gap| gap > 0) {
+            self.gap += gap;
+            self.next.group = group;
+        }
     }
 }
 
@@ -112,6 +131,27 @@ mod tests {
         assert_eq!(ends, [(false, false), (true, false), (true, true), (false, false)]);
         let object = cache.find(loc(0, 1)).unwrap();
         assert_eq!((object.readable_from(0), object.subgroup_id(), object.received_at(), object.completed_at()), (&b"b"[..], 1, at, Some(at)));
+    }
+
+    /// Groups started at chosen IDs leave out those between, the first object after a gap tells it, never going back.
+    #[test]
+    fn a_group_started_later_tells_the_gap_before_it() {
+        let mut cache = ObjectCache::new(8, 64, 64);
+        let mut producer = Producer::new();
+        let at = Timestamp::from_micros(5);
+        producer.start_group(&mut cache, 0);
+        assert_eq!(producer.push(&mut cache, b"a", Produced::at(at)), Ok(loc(0, 0)));
+        // nothing in groups 1 to 3
+        producer.start_group(&mut cache, 2);
+        producer.start_group(&mut cache, 4);
+        assert_eq!(producer.push(&mut cache, b"b", Produced::at(at)), Ok(loc(4, 0)));
+        assert_eq!(producer.push(&mut cache, b"c", Produced::at(at)), Ok(loc(4, 1)));
+        producer.start_group(&mut cache, 3);
+        assert_eq!(producer.push(&mut cache, b"d", Produced::at(at)), Ok(loc(5, 0)));
+        let gap = |location| cache.find(location).unwrap().properties().get_varint(PRIOR_GROUP_ID_GAP);
+        assert_eq!([loc(0, 0), loc(4, 0), loc(4, 1), loc(5, 0)].map(gap), [None, Some(3), None, None]);
+        assert!(cache.find(loc(0, 0)).unwrap().end_of_group());
+        assert_eq!(cache.first_possible(loc(1, 0)), loc(4, 0));
     }
 
     /// A datagram ends no Subgroup's stream: the stream object before it does, the datagram ends the Group.

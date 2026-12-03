@@ -296,6 +296,13 @@ impl Publication {
         self.track.notify();
     }
 
+    /// Ends the current group and goes on with `group`, the groups before it left out: e.g. tracks whose groups
+    /// begin together under the same IDs, see `Producer::start_group`.
+    pub fn start_group(&mut self, group: u64) {
+        self.producer.start_group(&mut self.track.state().cache, group);
+        self.track.notify();
+    }
+
     /// Ends the track after the objects sent so far.
     pub fn finish(self) {}
 }
