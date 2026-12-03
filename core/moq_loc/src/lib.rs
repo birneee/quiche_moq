@@ -11,7 +11,7 @@
 pub mod property;
 
 pub use property::{
-    AudioConfig, AudioLevel, LocProperties, LocProperty, Timescale, Timestamp, VideoConfig,
+    AudioConfig, AudioLevel, FrameFlags, LocProperties, LocProperty, Timescale, Timestamp, VideoConfig,
     VideoFrameMarking, AUDIO_CONFIG_ID, AUDIO_LEVEL_ID, TIMESCALE_ID, TIMESTAMP_ID,
     VIDEO_CONFIG_ID, VIDEO_FRAME_MARKING_ID,
 };

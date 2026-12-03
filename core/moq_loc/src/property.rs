@@ -39,23 +39,43 @@ pub struct Timescale(pub u64);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VideoFrameMarking(pub Vec<u8>);
 
+/// The flags of a frame within a layer (RFC 9626 §3.1).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FrameFlags {
+    /// S: the first part of the frame within its layer
+    pub start: bool,
+    /// E: the last part of the frame within its layer
+    pub end: bool,
+    /// I: decodable without temporally prior frames, e.g. an IDR picture
+    pub independent: bool,
+    /// D: the stream stays decodable without it
+    pub discardable: bool,
+    /// B: of a temporal layer above 0, depends only on temporal layer 0
+    pub base_layer_sync: bool,
+}
+
 impl VideoFrameMarking {
-    /// The marking of a layer of a scalable frame: `start`/`end` its first/last layer, `independent` a keyframe.
-    pub fn new(start: bool, end: bool, independent: bool, temporal_id: u8, layer_id: u8) -> Self {
-        let flags = u8::from(start) << 7 | u8::from(end) << 6 | u8::from(independent) << 5;
-        Self(vec![flags | temporal_id & 0x07, layer_id])
+    /// The marking of a frame within the layer `temporal_id`, `layer_id` (RFC 9626 §3.1), without TL0PICIDX.
+    pub fn new(flags: FrameFlags, temporal_id: u8, layer_id: u8) -> Self {
+        let FrameFlags { start, end, independent, discardable, base_layer_sync } = flags;
+        let bits = u8::from(start) << 7 | u8::from(end) << 6 | u8::from(independent) << 5 | u8::from(discardable) << 4 | u8::from(base_layer_sync) << 3;
+        Self(vec![bits | temporal_id & 0x07, layer_id])
     }
 
     fn flag(&self, bit: u8) -> bool {
         self.0.first().is_some_and(|b0| b0 & bit != 0)
     }
 
-    /// Start of frame (S): the first layer of a frame.
+    pub fn flags(&self) -> FrameFlags {
+        FrameFlags { start: self.is_start(), end: self.is_end(), independent: self.is_independent(), discardable: self.flag(0x10), base_layer_sync: self.flag(0x08) }
+    }
+
+    /// Start of frame (S): the first part of a frame within its layer.
     pub fn is_start(&self) -> bool {
         self.flag(0x80)
     }
 
-    /// End of frame (E): the last layer of a frame.
+    /// End of frame (E): the last part of a frame within its layer.
     pub fn is_end(&self) -> bool {
         self.flag(0x40)
     }
@@ -345,13 +365,15 @@ mod tests {
 
 #[cfg(test)]
 mod frame_marking_tests {
-    use super::VideoFrameMarking;
+    use super::{FrameFlags, VideoFrameMarking};
 
     #[test]
     fn fields_round_trip() {
-        let marking = VideoFrameMarking::new(false, true, true, 2, 1);
-        assert_eq!(marking.0, [0x62, 1]);
-        let fields = (marking.is_start(), marking.is_end(), marking.is_independent(), marking.temporal_id(), marking.layer_id());
-        assert_eq!(fields, (false, true, true, 2, 1));
+        let flags = FrameFlags { end: true, independent: true, discardable: true, ..FrameFlags::default() };
+        let marking = VideoFrameMarking::new(flags, 2, 0x10);
+        assert_eq!(marking.0, [0x72, 0x10]);
+        assert_eq!((marking.flags(), marking.temporal_id(), marking.layer_id()), (flags, 2, 0x10));
+        let synced = VideoFrameMarking::new(FrameFlags { base_layer_sync: true, ..FrameFlags::default() }, 1, 0);
+        assert_eq!(synced.0, [0x09, 0]);
     }
 }
