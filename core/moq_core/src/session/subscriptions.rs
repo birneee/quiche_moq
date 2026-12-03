@@ -233,6 +233,12 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
         self.in_tracks.get(&track_alias).is_some_and(|t| t.is_fully_done(self.now))
     }
 
+    /// Why the publisher ended `track_alias`, by its PUBLISH_DONE, once every stream it announced ended: see
+    /// [`Self::recv_track_fully_done`].
+    pub fn recv_track_done(&self, track_alias: TrackAlias) -> Option<PublishDoneStatus> {
+        self.in_tracks.get(&track_alias).and_then(|t| t.done(self.now))
+    }
+
     /// Stops reading `track_alias`: its streams get STOP_SENDING, unread they
     /// would hold flow-control credit.
     pub(super) fn drop_in_track(&mut self, track_alias: TrackAlias, t: &mut impl Transport) {

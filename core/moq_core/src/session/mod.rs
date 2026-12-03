@@ -987,7 +987,7 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
                 let req_id = cm.request_id();
                 if let Some(&track_alias) = self.active_subscriptions.get(&req_id) {
                     if let Some(track) = self.in_tracks.get_mut(&track_alias) {
-                        track.mark_done(cm.stream_count(), self.now);
+                        track.mark_done(cm.status(), cm.stream_count(), self.now);
                     }
                 } else {
                     self.cancel_request(req_id, t);

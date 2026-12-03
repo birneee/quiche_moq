@@ -105,9 +105,8 @@ impl Intake {
                 break;
             }
         }
-        if read.ended.is_none() && session.recv_track_fully_done(alias) {
-            read.ended = Some(PublishDoneStatus::TrackEnded);
-        }
+        // with the publisher's status, which a relay passes on
+        read.ended = read.ended.or_else(|| session.recv_track_done(alias));
         if read.ended.is_some() {
             self.abandon();
         }

@@ -197,6 +197,11 @@ impl Track {
         self.notify();
     }
 
+    /// How the track ended, e.g. by its publisher's PUBLISH_DONE; `None` while more objects may come.
+    pub fn ended(&self) -> Option<PublishDoneStatus> {
+        self.state().ended
+    }
+
     /// Waits until the track is served to a subscription.
     pub async fn served(&self) {
         self.until(|state| state.served > 0).await

@@ -1425,7 +1425,9 @@ mod tests {
                 }
                 if ended {
                     while subscribed.next_arrived().await.is_some() {}
+                    assert_eq!(subscribed.track().ended(), Some(PublishDoneStatus::TooFarBehind));
                 } else {
+                    assert_eq!(subscribed.track().ended(), None);
                     publication.send_object(b"e").unwrap();
                     while subscribed.next_arrived().await.unwrap().payload != b"e" {}
                 }

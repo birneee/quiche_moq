@@ -9,7 +9,7 @@ use core::time::Duration;
 
 use log::debug;
 use smallvec::SmallVec;
-use moq_wire::{Location, TrackAlias};
+use moq_wire::{Location, PublishDoneStatus, TrackAlias};
 use crate::time::Timestamp;
 
 /// How long after PUBLISH_DONE a track waits for streams it can't account
@@ -33,6 +33,8 @@ pub(crate) struct InTrack {
     finned_streams: u64,
     /// Total streams expected and when PUBLISH_DONE announced them.
     pub(crate) expected_streams: Option<(u64, Timestamp)>,
+    /// Why the publisher ended it, by its PUBLISH_DONE.
+    done_status: Option<PublishDoneStatus>,
     /// The stream that delivered each current object first, a second stream
     /// with the same `Location` (a Subgroup resent after a reset, draft-19
     /// §2.2) is checked against it instead of reaching the app twice (§9.1).
@@ -72,6 +74,7 @@ impl InTrack {
             readable_streams: SmallVec::new(),
             finned_streams: 0,
             expected_streams: None,
+            done_status: None,
             owned_locations: HashMap::default(),
             duplicate_discard: HashMap::default(),
             standby: HashMap::default(),
@@ -102,8 +105,14 @@ impl InTrack {
         })
     }
 
-    pub(crate) fn mark_done(&mut self, stream_count: u64, now: Timestamp) {
+    pub(crate) fn mark_done(&mut self, status: PublishDoneStatus, stream_count: u64, now: Timestamp) {
         self.expected_streams = Some((stream_count, now));
+        self.done_status = Some(status);
+    }
+
+    /// Why the publisher ended it, once [`Self::is_fully_done`].
+    pub(crate) fn done(&self, now: Timestamp) -> Option<PublishDoneStatus> {
+        self.done_status.filter(|_| self.is_fully_done(now))
     }
 
     pub(crate) fn publish_done_received(&self) -> bool {

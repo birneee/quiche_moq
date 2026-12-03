@@ -92,8 +92,8 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
             return;
         }
         if let Some(track) = self.active_subscriptions.get(&request_id).and_then(|alias| self.in_tracks.get_mut(alias)) {
-            // ended by the publisher as by PUBLISH_DONE, without awaiting further streams
-            track.mark_done(0, self.now);
+            // ended by the publisher as by PUBLISH_DONE, without awaiting further streams nor telling why
+            track.mark_done(PublishDoneStatus::TrackEnded, 0, self.now);
         } else if self.sent_namespaces.remove(&request_id).is_some() {
             self.events.push_back(Event::RequestFailed { request_id, failure: RequestFailure::Cancelled });
         } else {
