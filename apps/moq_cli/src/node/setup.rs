@@ -156,7 +156,7 @@ pub(super) fn build_runner(args: &Args) -> Runner {
             sigusr1_actions: args.sigusr1.clone(),
             sigusr2_actions: args.sigusr2.clone(),
             padding_stream_connect_only: args.padding_stream_connect_only,
-            prewarm: args.prewarm,
+            prewarm: !args.no_prewarm,
             unpub_namespaces: args.unpub.clone(),
             sigusr1_source: None,
             sigusr2_source: None,

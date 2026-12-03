@@ -31,6 +31,14 @@ impl FetchRange {
         }
     }
 
+    /// The first Location after the range.
+    pub fn until(&self) -> Location {
+        match self.end.object {
+            0 => Location { group: self.end.group.saturating_add(1), object: 0 },
+            _ => self.end,
+        }
+    }
+
     /// FETCH_OK's End Location: `end`, or past `largest` if the range reaches beyond (§10.13).
     pub fn end_location(&self, largest: Location) -> Location {
         let beyond = match self.end.object {

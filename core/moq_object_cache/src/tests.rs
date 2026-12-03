@@ -281,6 +281,32 @@ fn mismatched_join_is_rejected() {
     assert!(matches!(joined, Err(JoinError::Mismatch)));
 }
 
+/// The same object as a datagram and on a subgroup: a different Forwarding Preference (draft-ietf-moq-transport-19
+/// §2.4.2).
+#[test]
+fn a_different_forwarding_preference_is_rejected() {
+    let mut cache = ObjectCache::new(4, 64, 64);
+    begin_or_join(&mut cache, new(loc(0, 0), 10)).unwrap();
+    let joined = begin_or_join(&mut cache, NewObject { datagram: true, ..new(loc(0, 0), 10) });
+    assert_eq!(joined, Err(JoinError::Mismatch));
+}
+
+/// Only Immutable Properties must agree, mutable ones may differ between sources (§2.4.2).
+#[test]
+fn sources_may_differ_in_mutable_properties_only() {
+    use moq_wire::property::{IMMUTABLE_PROPERTIES, OBJECT_DELIVERY_TIMEOUT};
+    use moq_wire::KeyValuePair;
+    let mut cache = ObjectCache::new(4, 64, 64);
+    let immutable = |value: &[u8]| KeyValuePair::Bytes(IMMUTABLE_PROPERTIES, value.to_vec());
+    let properties = [immutable(b"a"), KeyValuePair::Varint(OBJECT_DELIVERY_TIMEOUT, 1)].into_iter().collect();
+    begin_or_join(&mut cache, NewObject { properties, ..new(loc(0, 0), 10) }).unwrap();
+    let mutable_differs = [immutable(b"a")].into_iter().collect();
+    assert_eq!(begin_or_join(&mut cache, NewObject { properties: mutable_differs, ..new(loc(0, 0), 10) }), Ok(()));
+    let immutable_differs = [immutable(b"b")].into_iter().collect();
+    let joined = begin_or_join(&mut cache, NewObject { properties: immutable_differs, ..new(loc(0, 0), 10) });
+    assert_eq!(joined, Err(JoinError::Mismatch));
+}
+
 #[test]
 fn slower_source_bytes_already_covered_are_discarded_not_duplicated() {
     let mut cache = ObjectCache::new(4, 64, 64);

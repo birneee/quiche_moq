@@ -155,7 +155,13 @@ let
       repository = "https://github.com/birneee/quiche_moq";
       draft_versions = [ "draft-18" ];
       roles = {
-        relay.docker.image = "birneee-moq:latest";
+        relay.docker = {
+          image = "birneee-moq:latest";
+          endpoints = [
+            { url = "moqt://relay:4443"; transport = "quic"; }
+            { url = "https://relay:4443"; transport = "webtransport"; }
+          ];
+        };
         client.docker.image = "birneee-moq:latest";
       };
     };
@@ -218,6 +224,8 @@ let
       mkdir -p $out
       cp -r results/*/ $out/results
       cp run.log $out/
+      # the implementations' qlogs, if they write any
+      cp -r mlog $out/ 2>/dev/null || true
     '';
 
   # every pair the runner tests, by `<relay>--<client>`

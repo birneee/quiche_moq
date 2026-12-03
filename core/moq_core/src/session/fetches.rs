@@ -126,6 +126,8 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
         let request_id = self.available_request_id()?;
         let cm = FetchMessage { subscriber_priority: options.priority, group_order: Some(options.group_order), fill_timeout: options.fill_timeout, ..FetchMessage::new(request_id, kind) };
         self.send_request(request_id, &mut ControlMessageEnum::Fetch(cm), t)?;
+        // a FETCH gets no REQUEST_UPDATE from us: its request stream has nothing more to send (§3.3.2)
+        self.control_channel.finish_request_sending(request_id, t);
         self.fetches.insert(request_id, InFetch { group_order: options.group_order, stream_id: None, finished: false });
         self.next_request_id = self.next_request_id.next();
         Ok(Fetching { obligation: self.obligation(DroppedKind::Fetching, request_id) })
@@ -235,12 +237,40 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
     pub(super) fn fetch_refusal(&self, cm: &FetchMessage) -> Option<RequestErrorCode> {
         // §10.12.2: joining an Established subscription or a Pending one, the caller holds it until answered
         let joinable = |id: &RequestId| self.out_requests.contains_key(id) || matches!(self.unanswered_requests.get(id), Some(Unanswered::Subscribe { .. }));
-        if let FetchKind::RelativeJoining { joining_request_id, .. } | FetchKind::AbsoluteJoining { joining_request_id, .. } = cm.kind
+        if let Some(joining_request_id) = joining_request_id(cm)
             && !joinable(&joining_request_id)
         {
             return Some(RequestErrorCode::InvalidJoiningRequestId);
         }
         self.object_filter(&cm.range_filters).is_none().then_some(RequestErrorCode::InvalidFilter)
+    }
+
+    /// Whether `cm` joins a request the peer sent before it whose stream is not read yet: from draft 17 each request
+    /// has its own stream, a joining FETCH can arrive before its SUBSCRIBE, which is Pending for the subscriber then
+    /// (draft-ietf-moq-transport-19 §10.12.2).
+    pub(super) fn awaits_joined_request(&self, cm: &FetchMessage) -> bool {
+        joining_request_id(cm).is_some_and(|joined| {
+            let peers = joined.0 % 2 == self.next_expected_request_id.0 % 2;
+            peers && joined < cm.request_id && joined >= self.next_expected_request_id && !self.peer_request_ids_ahead.contains(&joined)
+        })
+    }
+
+    /// Hands out a peer's FETCH, or refuses it.
+    pub(super) fn receive_fetch(&mut self, cm: FetchMessage, t: &mut impl Transport) {
+        if let Some(error_code) = self.fetch_refusal(&cm) {
+            self.send_rejection(cm.request_id, Unanswered::Fetch, error_code, t);
+            return;
+        }
+        self.receive_request(cm.request_id, Unanswered::Fetch, cm, IncomingRequest::Fetch);
+    }
+
+    /// The joining FETCHes whose joined request arrived since.
+    pub(super) fn receive_joined_fetches(&mut self, t: &mut impl Transport) {
+        let (awaiting, joined) = core::mem::take(&mut self.fetches_awaiting_join).into_iter().partition(|cm| self.awaits_joined_request(cm));
+        self.fetches_awaiting_join = awaiting;
+        for cm in joined {
+            self.receive_fetch(cm, t);
+        }
     }
 
     /// FETCH_ERROR until draft 14.
@@ -306,5 +336,13 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
         let Some(out) = self.out_fetches.remove(&request_id) else { return false };
         out.reset(ResetCode::Canceled, t);
         true
+    }
+}
+
+/// The request a joining FETCH joins.
+fn joining_request_id(cm: &FetchMessage) -> Option<RequestId> {
+    match cm.kind {
+        FetchKind::RelativeJoining { joining_request_id, .. } | FetchKind::AbsoluteJoining { joining_request_id, .. } => Some(joining_request_id),
+        FetchKind::Standalone { .. } => None,
     }
 }

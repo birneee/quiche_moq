@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 use core::ops::ControlFlow;
 
 use moq_wire::object::ObjectStatus;
-use moq_wire::property::{PRIOR_GROUP_ID_GAP, PRIOR_OBJECT_ID_GAP};
+use moq_wire::property::{IMMUTABLE_PROPERTIES, PRIOR_GROUP_ID_GAP, PRIOR_OBJECT_ID_GAP};
 use moq_wire::{KeyValuePairs, Location, Timestamp};
 
 use crate::{CachedObjectMutRef, CachedObjectRef, ObjectState};
@@ -21,6 +21,8 @@ pub struct NewObject {
     pub publisher_priority: u8,
     /// Known to be the last Object of its Subgroup, else `ObjectCache::mark_end_of_subgroup` later.
     pub end_of_subgroup: bool,
+    /// Its Forwarding Preference is Datagram: it belongs to no Subgroup.
+    pub datagram: bool,
     pub properties: KeyValuePairs,
     pub payload_len: usize,
     /// When its first byte was received or produced, see `CachedObjectRef::received_at`.
@@ -30,7 +32,7 @@ pub struct NewObject {
 impl NewObject {
     /// In Subgroup 0, with publisher priority 0 and no properties.
     pub fn new(location: Location, payload_len: usize, received_at: Timestamp) -> Self {
-        Self { location, subgroup_id: 0, publisher_priority: 0, end_of_subgroup: false, properties: KeyValuePairs::new(), payload_len, received_at }
+        Self { location, subgroup_id: 0, publisher_priority: 0, end_of_subgroup: false, datagram: false, properties: KeyValuePairs::new(), payload_len, received_at }
     }
 }
 
@@ -500,8 +502,8 @@ pub enum BeginError {
 pub enum JoinError {
     /// `ObjectCache::begin` rejected the object: larger than the cache can hold, or no memory for it.
     CacheFull,
-    /// Another source began this Location with different payload_len/subgroup_id/properties: real disagreement,
-    /// not the identical-content multi-source fill `fold` assumes.
+    /// Another source began this Location with a different payload_len, subgroup_id, Forwarding Preference or Immutable
+    /// Properties: the track is malformed (draft-ietf-moq-transport-19 §2.4.2). Mutable properties may differ.
     Mismatch,
 }
 
@@ -518,10 +520,9 @@ pub fn put_datagram(
     payload: &[u8],
     received_at: Timestamp,
 ) -> Result<(), JoinError> {
-    let object = NewObject { publisher_priority, end_of_subgroup: true, properties, ..NewObject::new(loc, payload.len(), received_at) };
+    let object = NewObject { publisher_priority, end_of_subgroup: true, datagram: true, properties, ..NewObject::new(loc, payload.len(), received_at) };
     begin_or_join(cache, object)?;
     if let Some(mut object) = cache.find_mut(loc) {
-        object.set_datagram();
         object.set_status(status);
         if end_of_group {
             object.set_end_of_group();
@@ -549,7 +550,10 @@ pub fn begin_or_join(cache: &mut ObjectCache, object: NewObject) -> Result<(), J
 
 fn join(cache: &mut ObjectCache, object: NewObject) -> Result<(), JoinError> {
     if let Some(existing) = cache.find(object.location) {
-        let mismatch = existing.payload_len() != object.payload_len || existing.subgroup_id() != object.subgroup_id || existing.properties() != &object.properties;
+        let mismatch = existing.payload_len() != object.payload_len
+            || existing.subgroup_id() != object.subgroup_id
+            || existing.datagram() != object.datagram
+            || existing.properties().get_bytes(IMMUTABLE_PROPERTIES) != object.properties.get_bytes(IMMUTABLE_PROPERTIES);
         let canceled = existing.state() == ObjectState::Canceled;
         cache.evicted.clear();
         if mismatch {

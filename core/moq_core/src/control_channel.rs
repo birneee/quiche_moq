@@ -323,6 +323,15 @@ impl ControlChannel {
         Some(stream_id)
     }
 
+    /// draft 17+: nothing more is sent for `request_id`: our direction of its stream ends with a FIN once its messages
+    /// are sent, its answers are still read (draft-ietf-moq-transport-19 §3.3.2).
+    pub(crate) fn finish_request_sending(&mut self, request_id: RequestId, t: &mut impl Transport) {
+        let Some(&stream_id) = self.request_streams.get(&request_id) else { return };
+        let queue = self.pending_request_messages.remove(&stream_id).unwrap_or_default();
+        self.finishing_request_streams.insert(stream_id, queue);
+        self.flush_finishing_request_streams(t);
+    }
+
     /// draft 17+: cancels `request_id` (draft-ietf-moq-transport-19 §3.3.3), resets our direction of its stream and forgets it.
     /// Returns the stream, for the caller to also stop reading it.
     pub(crate) fn cancel_request_stream(&mut self, request_id: RequestId, t: &mut impl Transport) -> Option<u64> {

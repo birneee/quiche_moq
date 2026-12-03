@@ -131,6 +131,8 @@ pub struct MoqTransportSession<Q: DropQueue = LocalDropQueue> {
     next_expected_request_id: RequestId,
     /// From draft 17: the peer's Request IDs received above `next_expected_request_id`, its requests' streams may arrive in any order
     peer_request_ids_ahead: BTreeSet<RequestId>,
+    /// From draft 17: joining FETCHes whose joined request's stream is not read yet, answered once it is (§10.12.2)
+    fetches_awaiting_join: Vec<moq_wire::control_message::FetchMessage>,
     /// IDs handed out by `local_request_id`
     local_request_ids: u64,
     /// Readable streams that arrived before SETUP, read once it completed
@@ -254,6 +256,7 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
             next_request_id: INITIAL_CLIENT_REQUEST_ID,
             next_expected_request_id: INITIAL_SERVER_REQUEST_ID,
             peer_request_ids_ahead: BTreeSet::new(),
+            fetches_awaiting_join: Vec::new(),
             local_request_ids: 0,
             deferred_streams: Vec::new(),
             max_request_id: RequestId(0),
@@ -324,6 +327,7 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
             next_request_id: INITIAL_SERVER_REQUEST_ID,
             next_expected_request_id: INITIAL_CLIENT_REQUEST_ID,
             peer_request_ids_ahead: BTreeSet::new(),
+            fetches_awaiting_join: Vec::new(),
             local_request_ids: 0,
             deferred_streams: Vec::new(),
             max_request_id: RequestId(0),
@@ -763,6 +767,7 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
             if self.closed {
                 return ControlFlow::Break(());
             }
+            self.receive_joined_fetches(t);
             self.grant_request_ids(t);
         }
     }
@@ -1164,11 +1169,10 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
             }
             ControlMessageEnum::Fetch(cm) => {
                 self.control_channel.record_request_stream_if_needed(stream_id, cm.request_id, t);
-                if let Some(error_code) = self.fetch_refusal(&cm) {
-                    self.send_rejection(cm.request_id, Unanswered::Fetch, error_code, t);
-                    return;
+                match self.awaits_joined_request(&cm) {
+                    true => self.fetches_awaiting_join.push(cm),
+                    false => self.receive_fetch(cm, t),
                 }
-                self.receive_request(cm.request_id, Unanswered::Fetch, cm, IncomingRequest::Fetch);
             }
             ControlMessageEnum::FetchOk(cm) => {
                 let request_id = cm.request_id();

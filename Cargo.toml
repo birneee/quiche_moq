@@ -92,9 +92,3 @@ moq_wasm = { path = "transport/wasm", version = "0.1.0" }
 quiche = { git = "https://github.com/birneee/quiche.git", branch = "moq-combined" }
 octets = { git = "https://github.com/birneee/quiche.git", branch = "moq-combined" }
 qlog = { git = "https://github.com/birneee/quiche.git", branch = "moq-combined" }
-
-# codecs are too slow for real time unoptimized
-[profile.dev.package.openh264-sys2]
-opt-level = 3
-[profile.dev.package.opusic-sys]
-opt-level = 3

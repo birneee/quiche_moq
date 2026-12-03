@@ -57,14 +57,12 @@ impl Producer {
     pub fn push(&mut self, cache: &mut ObjectCache, payload: &[u8], produced: Produced) -> Result<Location, BeginError> {
         let Produced { subgroup_id, publisher_priority, properties, received_at, datagram } = produced;
         let location = self.next;
-        cache.begin(NewObject { location, subgroup_id, publisher_priority, end_of_subgroup: false, properties, payload_len: payload.len(), received_at })?;
+        cache.begin(NewObject { location, subgroup_id, publisher_priority, end_of_subgroup: false, datagram, properties, payload_len: payload.len(), received_at })?;
         let mut object = cache.find_mut(location).expect("the object begun");
         object.unfilled().copy_from_slice(payload);
         object.advance_write_pos(payload.len());
         object.note_completed(received_at);
-        if datagram {
-            object.set_datagram();
-        } else {
+        if !datagram {
             match self.last.iter_mut().find(|(subgroup, _)| *subgroup == subgroup_id) {
                 Some((_, last)) => *last = location,
                 None => self.last.push((subgroup_id, location)),

@@ -173,8 +173,8 @@ fn relay_holds_subscribe_until_publisher_appears() {
     assert_eq!(output, TEST_LINES);
 }
 
-/// A subscriber in Forward State 0 alone: the relay subscribes upstream in Forward 0 too,
-/// with `--prewarm` in Forward 1 to fill its cache (draft-ietf-moq-transport-19 §9.2).
+/// A subscriber in Forward State 0 alone: the relay subscribes upstream in Forward 1 to fill its cache
+/// (draft-ietf-moq-transport-19 §9.2), with `--no-prewarm` in Forward 0 too.
 /// A second subscriber in Forward 1 turns upstream to Forward 1 (draft-ietf-moq-transport-19 §9.5).
 #[rstest::rstest]
 #[case::paused(false, 0, &[1])]
@@ -187,7 +187,7 @@ fn relay_forwards_upstream_only_if_wanted_or_prewarm(#[case] prewarm: bool, #[ca
     let relay_args = Args {
         listen: Some(relay_port.into()),
         subscribe: vec!["*".parse().unwrap()],
-        prewarm,
+        no_prewarm: !prewarm,
         ..Default::default()
     };
     let pub_args = Args {
@@ -688,9 +688,10 @@ fn relay_fetches_upstream_what_its_cache_does_not_know() {
         setup_version: Some(version),
         connect: vec![format!("https://127.0.0.1:{relay_b_port}#upstream").parse().unwrap()],
         subscribe: vec![sub],
-        // what relay B fills by FETCH may arrive after what it had cached: written in order nonetheless. Longer than
-        // the test waits: the gaps are settled by what is known not to exist, the end of each group, not by time
-        out: vec![OutArg { max_jitter: Some(Duration::from_secs(5)), ..out_arg(&track, out_path.clone()) }],
+        // what relay B fills by FETCH may arrive after what it had cached: written in order nonetheless. A FETCH doesn't
+        // tell where a group ends (draft-ietf-moq-transport-19 §2.4.2): the rest of the fetched group stays unknown,
+        // waited for up to the jitter
+        out: vec![OutArg { max_jitter: Some(Duration::from_secs(1)), ..out_arg(&track, out_path.clone()) }],
         ..Default::default()
     };
 

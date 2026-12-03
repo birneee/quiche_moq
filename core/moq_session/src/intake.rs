@@ -129,7 +129,7 @@ impl Intake {
             match session.recv_new_obj_hdr(alias, t) {
                 Ok(RecvObjHdr::Header { location, subgroup_id, publisher_priority, end_of_group, header }) => {
                     let payload_len = header.payload_len();
-                    let object = NewObject { location, subgroup_id, publisher_priority, end_of_subgroup: false, properties: header.properties().clone(), payload_len, received_at: now };
+                    let object = NewObject { location, subgroup_id, publisher_priority, end_of_subgroup: false, datagram: false, properties: header.properties().clone(), payload_len, received_at: now };
                     match begin_or_join(cache, object) {
                         Ok(()) => {
                             if end_of_group {

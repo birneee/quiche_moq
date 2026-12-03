@@ -50,10 +50,10 @@ pub(crate) struct ObjectMeta {
 impl ObjectMeta {
     /// A Normal object, nothing of its payload written.
     pub(crate) fn new(object: NewObject) -> Self {
-        let NewObject { location, subgroup_id, publisher_priority, end_of_subgroup, properties, payload_len, received_at } = object;
+        let NewObject { location, subgroup_id, publisher_priority, end_of_subgroup, datagram, properties, payload_len, received_at } = object;
         Self {
             location, subgroup_id, publisher_priority, properties, payload_len, write_pos: 0, received_at, completed_at: None, sources: 0, end_of_subgroup,
-            end_of_group: false, datagram: false, subgroup_reset: false, canceled: false, status: ObjectStatus::Normal,
+            end_of_group: false, datagram, subgroup_reset: false, canceled: false, status: ObjectStatus::Normal,
         }
     }
 
@@ -202,9 +202,6 @@ impl CachedObjectMutRef<'_> {
     }
     pub fn set_end_of_group(&mut self) {
         self.meta.end_of_group = true;
-    }
-    pub fn set_datagram(&mut self) {
-        self.meta.datagram = true;
     }
     pub fn set_subgroup_reset(&mut self) {
         self.meta.subgroup_reset = true;

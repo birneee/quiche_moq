@@ -13,7 +13,8 @@ tls=()
 [ -f "$CERT" ] && tls=(--cert "$CERT" --key "$KEY")
 
 echo "Starting birneee-moq relay on port $PORT (draft-18)"
-# accepts every PUBLISH_NAMESPACE, PUBLISH and SUBSCRIBE and re-announces every namespace to all peers
-# TODO --listen "$PORT#native" once the runner can give clients a moqt:// URL of this relay,
-#  it delays WebTransport sessions by a round trip
-exec moq --listen "$PORT" "${tls[@]}" --setup-version 18 --relay-namespace '*' --pub '*' --sub '*'
+# native QUIC (moqt://) and WebTransport (https://) on one port, see the endpoints in sandbox/default.nix
+# accepts every PUBLISH_NAMESPACE, PUBLISH and SUBSCRIBE, forwards namespaces to their SUBSCRIBE_NAMESPACE subscribers
+# and subscribes to every publisher of a track (draft-ietf-moq-transport-18 §9.4)
+# with a cache deep enough for a late subscriber to catch up on whole groups of audio and video objects
+exec moq --listen "$PORT#native" "${tls[@]}" --setup-version 18 --pub '*' --sub '*#multi' --cache-depth 1024

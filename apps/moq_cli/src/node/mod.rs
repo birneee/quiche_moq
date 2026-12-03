@@ -164,7 +164,7 @@ struct AppData {
     // From --padding-stream-connect-only: restrict `TogglePaddingStream` to
     // --connect/#upstream connections, skipping --listen ones.
     padding_stream_connect_only: bool,
-    /// From --prewarm: relayed upstream subscriptions deliver even if no subscriber has Forward 1.
+    /// Unless --no-prewarm: relayed upstream subscriptions deliver even if no subscriber has Forward 1.
     prewarm: bool,
     // From --unpub: withdraw (PUBLISH_NAMESPACE_DONE) these namespaces on
     // every connection that actually announced them (see

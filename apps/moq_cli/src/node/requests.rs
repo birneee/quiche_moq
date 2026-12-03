@@ -227,7 +227,7 @@ pub(super) fn announce_namespaces(r: &mut Runner) {
 }
 
 /// Relayed upstream subscriptions deliver while a subscriber of the track has Forward State 1,
-/// with `--prewarm` always (draft-ietf-moq-transport-19 §9.2).
+/// always unless `--no-prewarm` (draft-ietf-moq-transport-19 §9.2).
 /// One REQUEST_UPDATE at a time per subscription, the next once it is answered.
 pub(super) fn sync_relayed_forward(r: &mut Runner) {
     let (conns, ad) = r.endpoint.mut_conns_and_app_data();

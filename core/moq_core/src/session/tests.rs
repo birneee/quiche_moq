@@ -2247,6 +2247,60 @@ fn fetch_delivers_its_objects(#[values(moq_wire::MOQ_VERSION_DRAFT_07, moq_wire:
     assert!(!p.client.closed && !p.server.closed, "{version}");
 }
 
+/// We send no REQUEST_UPDATE for a FETCH: our direction of its request stream ends right after it, its FETCH_OK is
+/// still read (draft-ietf-moq-transport-19 §3.3.2).
+#[test]
+fn draft_17_fetch_request_stream_ends_after_the_fetch() {
+    use moq_wire::control_message::{FetchKind, FetchRange};
+    let mut p = d17_pipe();
+    let range = FetchRange { start: Location { group: 0, object: 0 }, end: Location { group: 1, object: 0 } };
+    let fetch = p.client.fetch(FetchKind::Standalone { namespace_trackname: "n1--t1".parse().unwrap(), range }, FetchOptions::default(), &mut p.client_t).unwrap();
+    let request_stream = p.client.control_channel.request_stream(fetch.request_id()).unwrap();
+    p.advance();
+    assert!(p.client_t.stream_finished(request_stream));
+    let Some(IncomingRequest::Fetch(request)) = next_request(&mut p.server) else { panic!("expected a FETCH") };
+    let ok = crate::FetchOk { end_of_track: false, end_location: Location { group: 0, object: 1 }, group_order: GroupOrder::Ascending };
+    let _response = p.server.accept_request(request, ok, &mut p.server_t).unwrap();
+    p.advance();
+    assert!(find_event(&mut p.client, |e| matches!(e, Event::FetchOk { request_id, .. } if request_id == fetch.request_id()).then_some(())).is_some());
+}
+
+fn joining(joining_request_id: RequestId) -> moq_wire::control_message::FetchKind {
+    moq_wire::control_message::FetchKind::RelativeJoining { joining_request_id, groups_before: 0 }
+}
+
+/// A joining FETCH read before the stream of its SUBSCRIBE waits for it, not refused (draft-ietf-moq-transport-19
+/// §10.12.2).
+#[test]
+fn draft_17_joining_fetch_before_its_subscribe_waits_for_it() {
+    let mut p = d17_pipe();
+    let subscription = subscribe(&mut p);
+    let fetch = p.client.fetch(joining(subscription.request_id()), FetchOptions::default(), &mut p.client_t).unwrap();
+    let stream_of = |p: &crate::test_utils::MockPipe, request_id| p.client.control_channel.request_stream(request_id).unwrap();
+    let (subscribe_stream, fetch_stream) = (stream_of(&p, subscription.request_id()), stream_of(&p, fetch.request_id()));
+    p.deliver();
+    p.server.handle(&mut p.server_t, &[fetch_stream], p.now);
+    assert!(next_request(&mut p.server).is_none(), "the FETCH waits");
+    p.server.handle(&mut p.server_t, &[subscribe_stream], p.now);
+    assert!(matches!(next_request(&mut p.server), Some(IncomingRequest::Subscribe(_))));
+    assert!(matches!(next_request(&mut p.server), Some(IncomingRequest::Fetch(_))));
+}
+
+/// A joining FETCH of a request the peer did not send before it is refused (draft-ietf-moq-transport-19 §10.12.2).
+#[test]
+fn draft_17_joining_fetch_of_no_earlier_request_is_refused() {
+    let mut p = d17_pipe();
+    let fetch = p.client.fetch(joining(RequestId(2)), FetchOptions::default(), &mut p.client_t).unwrap();
+    p.advance();
+    p.advance();
+    assert!(next_request(&mut p.server).is_none());
+    let refused = find_event(&mut p.client, |e| match e {
+        Event::RequestFailed { request_id, failure: RequestFailure::Rejected(error) } if request_id == fetch.request_id() => Some(error.error_code()),
+        _ => None,
+    });
+    assert_eq!(refused, Some(RequestErrorCode::InvalidJoiningRequestId));
+}
+
 /// Cancelling a fetch stops its answer: FETCH_CANCEL until draft 16, cancelling the request after.
 #[rstest::rstest]
 fn cancelled_fetch_ends_its_answer(#[values(MOQ_VERSION_DRAFT_16, moq_wire::MOQ_VERSION_DRAFT_19)] version: Version) {

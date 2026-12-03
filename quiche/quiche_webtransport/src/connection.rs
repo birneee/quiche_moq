@@ -300,6 +300,8 @@ impl Connection {
                 if let Err(e) = h3.send_response_with_priority(quic, resp.session_id(), &hdrs, &priority, false) {
                     error!("WebTransport session {} not answered: {e:?}", resp.session_id());
                 }
+                // `send_response_with_priority` only tells the peer, the response is to go out first
+                quic.stream_priority(resp.session_id(), SESSION_STREAM_URGENCY, false).ok();
                 false
             });
         }

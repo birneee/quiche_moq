@@ -398,12 +398,13 @@ pub struct Args {
     #[arg(long)]
     pub padding_stream_connect_only: bool,
 
-    /// Relaying, keep upstream subscriptions delivering while every subscriber
-    /// of the track is at Forward State 0: a standby switching to Forward 1
-    /// finds the cache warm. Without it upstream is paused too, saving the
-    /// traffic (draft-ietf-moq-transport-19 §9.2).
+    /// Relaying, pause upstream subscriptions while every subscriber of the
+    /// track is at Forward State 0, saving the traffic. By default they deliver
+    /// in Forward State 1 whatever the subscribers ask, as a relay SHOULD
+    /// (draft-ietf-moq-transport-19 §9.2): a standby switching to Forward 1 finds
+    /// the cache warm.
     #[arg(long)]
-    pub prewarm: bool,
+    pub no_prewarm: bool,
 
     /// Namespace to withdraw (PUBLISH_NAMESPACE_DONE) when the `unpub`
     /// action fires, on every connection that actually announced it via

@@ -24,12 +24,6 @@ enum Served {
 }
 
 impl Served {
-    fn location(self) -> Location {
-        match self {
-            Self::Object(location) | Self::Unknown(location) => location,
-        }
-    }
-
     /// Where the unknown status it stands for ends: an object that `servable` no longer finds is unknown too.
     fn unknown_until<'a>(self, servable: impl Fn(Location) -> Option<CachedObjectRef<'a>>) -> Option<Location> {
         match self {
@@ -83,9 +77,73 @@ fn servable(cache: &ObjectCache, location: Location, expired_before: Option<Time
     cache.find(location).filter(|object| object.state() != ObjectState::Canceled && expired_before.is_none_or(|expired_before| object.received_at() >= expired_before))
 }
 
-/// The objects of `range` that exist as far as `cache` knows.
-fn existing(cache: &ObjectCache, range: FetchRange) -> impl Iterator<Item = Location> + '_ {
-    cache.objects_after(None).filter(move |object| range.contains(object.location()) && object.status() == ObjectStatus::Normal).map(|object| object.location())
+/// The cached objects of `range` before `until` in ascending order, before each, and before `until`, the run of
+/// Locations of unknown status: those that `ObjectCache::first_possible` doesn't rule out (draft-ietf-moq-transport-19
+/// §2.1).
+fn ascending(cache: &ObjectCache, range: FetchRange, until: Location) -> Vec<Served> {
+    let mut served = Vec::new();
+    let mut possible = range.start;
+    let unknown_before = |served: &mut Vec<Served>, possible: Location, location: Location| {
+        if cache.first_possible(possible) < location {
+            served.extend(location.prev().map(Served::Unknown));
+        }
+    };
+    for object in cache.objects_after(None).filter(|object| range.contains(object.location()) && object.location() < until) {
+        let location = object.location();
+        unknown_before(&mut served, possible, location);
+        if object.status() == ObjectStatus::Normal {
+            served.push(Served::Object(location));
+        }
+        possible = location.next();
+    }
+    unknown_before(&mut served, possible, until);
+    served
+}
+
+/// [`ascending`] in the order of a descending fetch, Groups from the highest, Objects ascending within one. An End of
+/// Range covers the Locations between the prior entry and its own (draft-ietf-moq-transport-19 §11.4.4.2), read in
+/// that order: before a Group's first object it also covers the rest of the prior entry's Group and the Groups between.
+fn descending(cache: &ObjectCache, range: FetchRange, until: Location) -> Vec<Served> {
+    let start = |group: u64| Location { group, object: 0 };
+    // whether an object may exist from `from` up to before `to`
+    let possible = |from: Location, to: Location| from < to && cache.first_possible(from) < to;
+    // whether one may exist after `prior` in its Group
+    let rest_of_group = |prior: Location| possible(prior.next(), start(prior.group.saturating_add(1)).min(until));
+    let cached: Vec<(Location, bool)> = cache.objects_after(None)
+        .filter(|object| range.contains(object.location()) && object.location() < until)
+        .map(|object| (object.location(), object.status() == ObjectStatus::Normal))
+        .collect();
+    let mut served = Vec::new();
+    let mut prior: Option<Location> = None;
+    for group in cached.chunk_by(|a, b| a.0.group == b.0.group).rev() {
+        let first = group[0].0;
+        // the Groups above it up to the prior entry's, and its Objects before the first
+        let groups_above = match prior {
+            None => possible(start(first.group.saturating_add(1)), until),
+            Some(prior) => rest_of_group(prior) || possible(start(first.group.saturating_add(1)), start(prior.group)),
+        };
+        if groups_above || possible(start(first.group).max(range.start), first) {
+            let before = first.object.checked_sub(1).map(|object| Location { object, ..first });
+            served.extend(before.or_else(|| start(first.group.saturating_add(2)).prev()).map(Served::Unknown));
+        }
+        for (i, &(location, normal)) in group.iter().enumerate() {
+            if i > 0 && possible(group[i - 1].0.next(), location) {
+                served.extend(location.prev().map(Served::Unknown));
+            }
+            if normal {
+                served.push(Served::Object(location));
+            }
+        }
+        prior = Some(group[group.len() - 1].0);
+    }
+    let unknown_below = match prior {
+        None => possible(range.start, until),
+        Some(prior) => rest_of_group(prior) || possible(range.start, start(prior.group)),
+    };
+    if unknown_below {
+        served.extend(start(range.start.group.saturating_add(1)).prev().map(Served::Unknown));
+    }
+    served
 }
 
 /// How far a [`FetchServing::send`] got.
@@ -110,9 +168,7 @@ impl FetchServing {
     /// (draft-ietf-moq-transport-19 §10.12).
     /// - `expired_before`: objects received before it are past the track's MAX_CACHE_DURATION
     pub fn knows(cache: &ObjectCache, range: FetchRange, expired_before: Option<Timestamp>) -> bool {
-        // before the cache, whether objects exist is unknown
-        let from_start = cache.next_after(None).is_some_and(|oldest| oldest.location() <= range.start);
-        from_start && existing(cache, range).all(|location| servable(cache, location, expired_before).is_some())
+        ascending(cache, range, range.until()).into_iter().all(|served| matches!(served, Served::Object(location) if servable(cache, location, expired_before).is_some()))
     }
 
     /// What `cache` has of `range` for a FETCH in `group_order` of a session of `version`, with the FETCH_OK for it.
@@ -122,20 +178,12 @@ impl FetchServing {
         if version.draft() < 16 && !Self::knows(cache, range, expired_before) {
             return Err(FetchRefusal::UnknownStatus);
         }
-        let mut objects: Vec<Served> = existing(cache, range).map(Served::Object).collect();
-        let oldest = cache.next_after(None).map(|object| object.location()).filter(|&oldest| oldest > range.start);
-        match group_order {
-            GroupOrder::Ascending => drop(objects.splice(0..0, oldest.and_then(Location::prev).map(Served::Unknown))),
-            GroupOrder::Descending => {
-                objects.sort_by_key(|served| (core::cmp::Reverse(served.location().group), served.location().object));
-                // what the cache lacks of its first group comes right before that group's objects, the groups below last
-                let its_group = objects.partition_point(|served| oldest.is_some_and(|oldest| served.location().group > oldest.group));
-                let before_in_group = oldest.and_then(|oldest| Some(Location { object: oldest.object.checked_sub(1)?, ..oldest }));
-                objects.splice(its_group..its_group, before_in_group.map(Served::Unknown));
-                let groups_below = oldest.filter(|oldest| oldest.group > range.start.group).and_then(|_| Location { group: range.start.group + 1, object: 0 }.prev());
-                objects.extend(groups_below.map(Served::Unknown));
-            }
-        }
+        // after the latest object nothing is published yet
+        let until = range.until().min(largest.next());
+        let objects = match group_order {
+            GroupOrder::Ascending => ascending(cache, range, until),
+            GroupOrder::Descending => descending(cache, range, until),
+        };
         let ok = FetchOk { end_of_track: false, end_location: range.end_location(largest), group_order };
         Ok((Self { pending: objects.into(), sending: None, unknown_ranges: version.draft() >= 16 }, ok))
     }
@@ -215,8 +263,6 @@ pub struct FetchIntake {
     prior: Option<Location>,
     /// An entry came before the prior one: Groups in descending order.
     descending: bool,
-    /// The Groups an End of Range of unknown status covers, first and last: not known complete.
-    unknown: Vec<(u64, u64)>,
 }
 
 /// What one [`FetchIntake::read`] did.
@@ -234,7 +280,7 @@ pub struct FetchRead {
 impl FetchIntake {
     /// For a FETCH of the objects before `until`.
     pub fn new(until: Location) -> Self {
-        Self { until, reading: None, last_of_subgroup: Vec::new(), prior: None, descending: false, unknown: Vec::new() }
+        Self { until, reading: None, last_of_subgroup: Vec::new(), prior: None, descending: false }
     }
 
     /// Nothing exists after the prior entry up to before `end`: a gap in the fetch stream (draft-ietf-moq-transport-19
@@ -291,15 +337,10 @@ impl FetchIntake {
                     self.absent_after_prior(cache, location);
                     self.note_entry(location);
                     let (datagram, subgroup_id) = (subgroup_id.is_none(), subgroup_id.unwrap_or(0));
-                    let object = NewObject { location, subgroup_id, publisher_priority, end_of_subgroup: false, properties, payload_len, received_at: now };
+                    let object = NewObject { location, subgroup_id, publisher_priority, end_of_subgroup: false, datagram, properties, payload_len, received_at: now };
                     match begin_or_join(cache, object) {
-                        Ok(()) => if let Some(mut cached) = cache.find_mut(location) {
-                            if datagram {
-                                cached.set_datagram();
-                            }
-                            if status != ObjectStatus::Normal {
-                                cached.set_status(status);
-                            }
+                        Ok(()) => if let Some(mut cached) = cache.find_mut(location).filter(|_| status != ObjectStatus::Normal) {
+                            cached.set_status(status);
                         },
                         Err(JoinError::Mismatch) => {
                             malformed = true;
@@ -317,27 +358,22 @@ impl FetchIntake {
                 }
                 // the objects after the prior entry up to `location` don't exist, or are of unknown status
                 Ok(FetchEntry::EndOfRange { location, unknown }) => {
-                    match unknown {
-                        false => self.absent_after_prior(cache, location.next()),
-                        true => self.unknown.push((self.prior.map_or(0, |prior| prior.group), location.group)),
+                    if !unknown {
+                        self.absent_after_prior(cache, location.next());
                     }
                     self.note_entry(location);
                 }
                 Err(Error::Done) => break false,
                 Err(Error::Fin) => {
-                    // in ascending order the range is complete: nothing exists after the last entry, the largest
-                    // Object fetched of a Group before `until` ends it unless part of it is of unknown status
+                    // in ascending order the range is complete: nothing exists after the last entry. Not an END_OF_GROUP:
+                    // a Group's final Object stays unknown by a gap in a FETCH (draft-ietf-moq-transport-19 §2.4.2)
                     if !self.descending {
                         self.absent_after_prior(cache, self.until);
-                        let groups = self.last_of_subgroup.iter().map(|&((group, _), _)| group).filter(|&group| group < self.until.group);
-                        for group in groups.collect::<Vec<_>>() {
-                            let largest = self.last_of_subgroup.iter().filter(|((g, _), _)| *g == group).map(|&(_, location)| location).max();
-                            if let Some(largest) = largest.filter(|_| !self.unknown.iter().any(|&(first, last)| first <= group && group <= last)) {
-                                cache.mark_end_of_group(largest);
-                            }
-                        }
                     }
-                    // the Subgroups of Groups before `until` end with what was fetched of them
+                    // the Subgroups of Groups before `until` end with what was fetched of them, so their streams to
+                    // subscribers end
+                    // TODO a FIN claims the Subgroup's final Object, which a FETCH doesn't tell (draft-ietf-moq-transport-19
+                    //  §2.4.2); reset the streams instead once RESET_STREAM_AT keeps what was sent reliable
                     for &((group, _), location) in &self.last_of_subgroup {
                         if group < self.until.group {
                             cache.mark_end_of_subgroup(location);
@@ -497,6 +533,19 @@ mod tests {
         }
     }
 
+    /// Objects not received yet may exist: a relay asks upstream (draft-ietf-moq-transport-19 §10.12).
+    #[test]
+    fn objects_not_received_yet_are_of_unknown_status() {
+        let mut cache = ObjectCache::new(8, 64, 64);
+        let range = FetchRange { start: loc(1, 0), end: loc(1, 3) };
+        put(&mut cache, loc(1, 0), b"a");
+        assert!(!FetchServing::knows(&cache, range, None));
+        put(&mut cache, loc(1, 2), b"c");
+        assert!(!FetchServing::knows(&cache, range, None));
+        put(&mut cache, loc(1, 1), b"b");
+        assert!(FetchServing::knows(&cache, range, None));
+    }
+
     /// A gap in the stream would say they don't exist (draft-ietf-moq-transport-19 §10.12).
     #[test]
     fn a_canceled_object_is_of_unknown_status() {
@@ -504,10 +553,15 @@ mod tests {
         for (location, payload) in [(loc(0, 0), b"a"), (loc(1, 0), b"b"), (loc(2, 0), b"c")] {
             put(&mut cache, location, payload);
         }
+        for group in [0, 1] {
+            cache.mark_end_of_subgroup(loc(group, 0));
+            cache.mark_end_of_group(loc(group, 0));
+        }
         cache.find_mut(loc(1, 0)).unwrap().cancel();
         let range = FetchRange { start: loc(0, 0), end: loc(2, 0) };
         assert!(!FetchServing::knows(&cache, range, None));
-        assert!(FetchServing::knows(&cache, FetchRange { start: loc(2, 0), end: loc(2, 0) }, None));
+        assert!(FetchServing::knows(&cache, FetchRange { start: loc(2, 0), end: loc(2, 1) }, None));
+        assert!(!FetchServing::knows(&cache, FetchRange { start: loc(2, 0), end: loc(2, 0) }, None), "group 2 may go on");
         assert_eq!(fetch(&mut cache, range), Some(Vec::from([(loc(0, 0), b"a".to_vec()), (loc(2, 0), b"c".to_vec())])));
 
         let draft_15 = FetchServing::new(&cache, range, GroupOrder::Ascending, moq_core::wire::MOQ_VERSION_DRAFT_15, None);
@@ -516,19 +570,48 @@ mod tests {
         assert_eq!(draft_14.err().map(|refusal| refusal.code(moq_core::wire::MOQ_VERSION_DRAFT_14)), Some(RequestErrorCode::InternalError));
     }
 
-    /// In the fetch's order: a descending one tells what the cache lacks of its first group before that
-    /// group's objects, the groups below at its end (draft-ietf-moq-transport-19 §11.4.4.2).
+    /// In the fetch's order: an End of Range covers the Locations between the prior entry and its own as a descending
+    /// fetch delivers them, before a group's first object the rest of the group above too (draft-ietf-moq-transport-19
+    /// §11.4.4.2). Where a group's end is known, only what the cache lacks of it is unknown.
     #[test]
     fn a_descending_fetch_tells_unknown_objects_as_ranges() {
         for version in [MOQ_VERSION_DRAFT_16, moq_core::wire::MOQ_VERSION_DRAFT_19] {
-            assert_descending_ranges(version);
+            assert_descending_ranges(version, false);
+            assert_descending_ranges(version, true);
         }
     }
 
-    fn assert_descending_ranges(version: Version) {
+    /// From draft 18 an End of Range names a group after the prior entry's: unknown objects within a group after one of
+    /// its objects can't be told, the stream is reset as unknown status (draft-ietf-moq-transport-19 §11.4.4).
+    #[test]
+    fn a_gap_within_a_group_of_a_descending_fetch() {
+        for (version, progress) in [(MOQ_VERSION_DRAFT_16, FetchProgress::Finished), (moq_core::wire::MOQ_VERSION_DRAFT_19, FetchProgress::UnknownStatus)] {
+            let mut cache = ObjectCache::new(8, 64, 64);
+            put(&mut cache, loc(2, 0), b"a");
+            put(&mut cache, loc(2, 3), b"b");
+            cache.mark_end_of_subgroup(loc(2, 3));
+            cache.mark_end_of_group(loc(2, 3));
+            let mut p: MockPipe = init_mock_pipe(Config::pinned(version));
+            subscribed_track(&mut p);
+            let range = FetchRange { start: loc(2, 0), end: loc(3, 0) };
+            let kind = FetchKind::Standalone { namespace_trackname: "n1--t1".parse().unwrap(), range };
+            let _fetching = p.client.fetch(kind, FetchOptions { group_order: GroupOrder::Descending, ..Default::default() }, &mut p.client_t).unwrap();
+            p.advance();
+            let Some(IncomingRequest::Fetch(request)) = next_request(&mut p.server) else { panic!("a FETCH") };
+            let (mut serving, ok) = FetchServing::new(&cache, range, GroupOrder::Descending, version, None).unwrap();
+            let response = p.server.accept_request(request, ok, &mut p.server_t).unwrap();
+            assert_eq!(serving.send(&cache, None, &mut p.server, &mut p.server_t, &response), progress, "{version:?}");
+        }
+    }
+
+    fn assert_descending_ranges(version: Version, group_ends_known: bool) {
         let mut cache = ObjectCache::new(8, 64, 64);
         for location in [loc(2, 3), loc(2, 4), loc(3, 0), loc(4, 0), loc(5, 0)] {
             put(&mut cache, location, b"a");
+        }
+        for last in [loc(2, 4), loc(3, 0), loc(4, 0)].into_iter().filter(|_| group_ends_known) {
+            cache.mark_end_of_subgroup(last);
+            cache.mark_end_of_group(last);
         }
         cache.find_mut(loc(4, 0)).unwrap().cancel();
         let mut p: MockPipe = init_mock_pipe(Config::pinned(version));
@@ -550,16 +633,20 @@ mod tests {
             FetchEntry::EndOfRange { location, unknown } => Some((location, unknown)),
         })
         .collect();
-        let end_of_group_1 = loc(2, 0).prev().unwrap();
-        assert_eq!(told, [(loc(5, 0), false), (loc(4, 0), true), (loc(3, 0), false), (loc(2, 2), true), (loc(2, 3), false), (loc(2, 4), false), (end_of_group_1, true)], "{version:?}");
+        let end_of_group = |group: u64| loc(group + 1, 0).prev().unwrap();
+        let canceled = if group_ends_known { loc(4, 0) } else { end_of_group(4) };
+        let told_ok = [(loc(5, 0), false), (canceled, true), (loc(3, 0), false), (loc(2, 2), true), (loc(2, 3), false), (loc(2, 4), false), (end_of_group(1), true)];
+        assert_eq!(told, told_ok, "{version:?} {group_ends_known}");
     }
 
-    /// The groups before the end of the range are complete: their subgroups end with what was fetched.
+    /// The groups before the end of the range: their subgroups end with what was fetched, the rest of them doesn't exist.
     #[test]
     fn fetched_subgroups_before_the_last_group_are_ended() {
         let mut cache = ObjectCache::new(8, 64, 64);
         put(&mut cache, loc(0, 0), b"a");
         put(&mut cache, loc(1, 0), b"b");
+        cache.mark_end_of_subgroup(loc(0, 0));
+        cache.mark_end_of_group(loc(0, 0));
         let mut p: MockPipe = init_mock_pipe(Config::pinned(MOQ_VERSION_DRAFT_16));
         subscribed_track(&mut p);
         let range = FetchRange { start: loc(0, 0), end: loc(1, 1) };
@@ -577,8 +664,9 @@ mod tests {
         FetchIntake::new(range.end).read(&mut p.client, &mut p.client_t, &fetching, &mut received, p.now);
         assert!(received.find(loc(0, 0)).unwrap().end_of_subgroup());
         assert!(!received.find(loc(1, 0)).unwrap().end_of_subgroup(), "its group may go on");
-        assert!(received.find(loc(0, 0)).unwrap().end_of_group(), "a complete group ends with its largest object");
-        assert!(!received.find(loc(1, 0)).unwrap().end_of_group());
+        // the rest of group 0 doesn't exist, yet its final Object stays unknown (draft-ietf-moq-transport-19 §2.4.2)
+        assert_eq!(received.first_possible(loc(0, 1)), loc(1, 0));
+        assert!(!received.find(loc(0, 0)).unwrap().end_of_group());
     }
 
     /// A fetched object that differs from the cached one makes the track malformed: nothing of it is written into the
