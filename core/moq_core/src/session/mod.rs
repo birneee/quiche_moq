@@ -724,6 +724,13 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
                 Err(Error::Wire(e)) => {
                     return self.close_session(SessionCloseCode::ProtocolViolation, &format!("malformed control message: {e:?}"), t);
                 }
+                // the peer closes the session, the control stream ends with it (draft-ietf-moq-transport-19 §3.3.4)
+                Err(Error::Transport(StreamError::StreamReset(code))) if self.control_channel.is_control_stream(stream_id) && ResetCode::from(code) == ResetCode::SessionClosed => {
+                    debug!("the peer closes the session");
+                    t.close_session(SessionCloseCode::NoError, "closed by the peer");
+                    self.closed = true;
+                    return ControlFlow::Break(());
+                }
                 // the control stream must stay open for the whole session
                 Err(e) if self.control_channel.is_control_stream(stream_id) => {
                     return self.close_session(SessionCloseCode::ProtocolViolation, &format!("control stream ended: {e:?}"), t);

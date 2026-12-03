@@ -228,7 +228,11 @@ impl<S: Session, Q> Transport for SessionTransport<S, Q> {
         }
     }
 
+    /// Its streams end with it by a reset, not by the FIN a dropped stream may send (draft-ietf-webtrans-http3 §6).
     fn close_session(&mut self, code: SessionCloseCode, reason: &str) {
+        let code_gone = ResetCode::SessionClosed.to_u32();
+        self.send.drain().filter_map(|(_, send)| send.stream).for_each(|mut stream| stream.reset(code_gone));
+        self.recv.drain().filter_map(|(_, recv)| recv.stream).for_each(|mut stream| stream.stop(code_gone));
         self.session.close(code.into(), reason);
         self.closed = true;
     }
