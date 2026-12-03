@@ -25,6 +25,8 @@ pub(super) struct InFetch {
     pub(super) group_order: GroupOrder,
     /// its fetch stream, once it arrived
     stream_id: Option<u64>,
+    /// FETCH_OK arrived
+    answered: bool,
     /// the fetch stream ended, every object was read
     finished: bool,
 }
@@ -128,7 +130,7 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
         self.send_request(request_id, &mut ControlMessageEnum::Fetch(cm), t)?;
         // a FETCH gets no REQUEST_UPDATE from us: its request stream has nothing more to send (§3.3.2)
         self.control_channel.finish_request_sending(request_id, t);
-        self.fetches.insert(request_id, InFetch { group_order: options.group_order, stream_id: None, finished: false });
+        self.fetches.insert(request_id, InFetch { group_order: options.group_order, stream_id: None, answered: false, finished: false });
         self.next_request_id = self.next_request_id.next();
         Ok(Fetching { obligation: self.obligation(DroppedKind::Fetching, request_id) })
     }
@@ -220,6 +222,19 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
                 self.stop_in_stream(stream_id, t);
             }
         }
+    }
+
+    /// FETCH_OK answered our FETCH `request_id`: its group order, `None` if it is none.
+    pub(super) fn answer_fetch(&mut self, request_id: RequestId) -> Option<GroupOrder> {
+        let fetch = self.fetches.get_mut(&request_id)?;
+        fetch.answered = true;
+        Some(fetch.group_order)
+    }
+
+    /// Whether our FETCH `request_id` got its FETCH_OK: from then on its fetch stream ends it, by a FIN or a reset,
+    /// also when its request stream is cancelled (draft-ietf-moq-transport-19 §5.2).
+    pub(super) fn fetch_answered(&self, request_id: RequestId) -> bool {
+        self.fetches.get(&request_id).is_some_and(|fetch| fetch.answered)
     }
 
     /// Our FETCH failed: forgets it and stops its stream, `false` if it is none.

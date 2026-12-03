@@ -1177,8 +1177,8 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
             ControlMessageEnum::FetchOk(cm) => {
                 let request_id = cm.request_id();
                 // answered in the order we asked for
-                if let Some(fetch) = self.fetches.get(&request_id) {
-                    self.events.push_back(Event::FetchOk { request_id, end_of_track: cm.end_of_track, end_location: cm.end_location, group_order: fetch.group_order });
+                if let Some(group_order) = self.answer_fetch(request_id) {
+                    self.events.push_back(Event::FetchOk { request_id, end_of_track: cm.end_of_track, end_location: cm.end_location, group_order });
                 }
             }
             ControlMessageEnum::FetchError(cm) => {

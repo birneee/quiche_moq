@@ -85,6 +85,9 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
     /// draft 17+: the peer reset or stopped `request_id`'s stream, which cancels it (draft-ietf-moq-transport-19 §3.3.3).
     pub(super) fn peer_cancelled_request(&mut self, request_id: RequestId, t: &mut impl Transport) {
         self.cancel_request_stream(request_id, t);
+        if self.fetch_answered(request_id) {
+            return;
+        }
         if self.fail_pending_request(request_id, RequestFailure::Cancelled, t) {
             return;
         }

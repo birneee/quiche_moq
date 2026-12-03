@@ -2265,6 +2265,56 @@ fn draft_17_fetch_request_stream_ends_after_the_fetch() {
     assert!(find_event(&mut p.client, |e| matches!(e, Event::FetchOk { request_id, .. } if request_id == fetch.request_id()).then_some(())).is_some());
 }
 
+fn standalone_fetch(p: &mut crate::test_utils::MockPipe) -> Fetching {
+    use moq_wire::control_message::{FetchKind, FetchRange};
+    let range = FetchRange { start: Location { group: 0, object: 0 }, end: Location { group: 1, object: 0 } };
+    p.client.fetch(FetchKind::Standalone { namespace_trackname: "n1--t1".parse().unwrap(), range }, FetchOptions::default(), &mut p.client_t).unwrap()
+}
+
+/// After FETCH_OK the fetch stream ends the FETCH: the publisher stopping the request stream does not drop the
+/// objects still arriving, a publisher that cancels resets the fetch stream too (draft-ietf-moq-transport-19 §5.2).
+#[test]
+fn draft_17_an_answered_fetch_outlives_its_request_stream() {
+    let mut p = d17_pipe();
+    let fetch = standalone_fetch(&mut p);
+    let request_stream = p.client.control_channel.request_stream(fetch.request_id()).unwrap();
+    p.advance();
+    let Some(IncomingRequest::Fetch(request)) = next_request(&mut p.server) else { panic!("expected a FETCH") };
+    let ok = crate::FetchOk { end_of_track: false, end_location: Location { group: 0, object: 1 }, group_order: GroupOrder::Ascending };
+    let response = p.server.accept_request(request, ok, &mut p.server_t).unwrap();
+    p.server.send_fetch_entry(&response, &fetch_object(0, 0, b"ab"), &mut p.server_t).unwrap();
+    p.server.send_fetch_pld(&response, b"ab", &mut p.server_t).unwrap();
+    p.advance();
+    p.client_t.stopped.insert(request_stream);
+    p.advance();
+    p.server.send_fetch_entry(&response, &fetch_object(0, 1, b"c"), &mut p.server_t).unwrap();
+    p.server.send_fetch_pld(&response, b"c", &mut p.server_t).unwrap();
+    p.server.finish_fetch(response, &mut p.server_t).unwrap();
+    p.advance();
+    assert!(!p.client.closed && !p.server.closed);
+    assert_eq!(p.client.control_channel.request_stream(fetch.request_id()), None);
+    assert!(find_event(&mut p.client, |e| matches!(e, Event::RequestFailed { .. }).then_some(())).is_none());
+    for (object, payload) in [(0, &b"ab"[..]), (1, b"c")] {
+        assert_eq!(p.client.recv_fetch_entry(&fetch, &mut p.client_t).unwrap(), fetch_object(0, object, payload));
+        let mut buf = [0u8; 2];
+        assert_eq!(p.client.recv_fetch_pld(&fetch, &mut buf, &mut p.client_t).unwrap(), payload.len());
+    }
+    assert!(matches!(p.client.recv_fetch_entry(&fetch, &mut p.client_t), Err(Error::Fin)));
+}
+
+/// Before FETCH_OK the publisher stopping the request stream cancels the FETCH (draft-ietf-moq-transport-19 §3.3.3).
+#[test]
+fn draft_17_an_unanswered_fetch_is_cancelled_with_its_request_stream() {
+    let mut p = d17_pipe();
+    let fetch = standalone_fetch(&mut p);
+    let request_stream = p.client.control_channel.request_stream(fetch.request_id()).unwrap();
+    p.client_t.stopped.insert(request_stream);
+    p.advance();
+    let failed = find_event(&mut p.client, |e| matches!(e, Event::RequestFailed { request_id, failure: RequestFailure::Cancelled } if request_id == fetch.request_id()).then_some(()));
+    assert!(failed.is_some());
+    assert!(matches!(p.client.recv_fetch_entry(&fetch, &mut p.client_t), Err(Error::TrackEnded)));
+}
+
 fn joining(joining_request_id: RequestId) -> moq_wire::control_message::FetchKind {
     moq_wire::control_message::FetchKind::RelativeJoining { joining_request_id, groups_before: 0 }
 }
