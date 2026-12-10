@@ -255,7 +255,14 @@ impl LocalTrack {
     pub(crate) fn push_line(&mut self, payload: &[u8], debug_timestamp: bool) {
         // Every line is its own single-object Group/Subgroup.
         if !self.push_object(KeyValuePairs::new(), payload, debug_timestamp) {
-            warn!("cache full, dropping line object at {:?}", self.producer.next());
+            let location = self.producer.next();
+            warn!("cache full, dropping line object at {location:?}");
+            // A dropped datagram leaves a gap so later lines keep their sequence.
+            if self.datagram
+                && let Some(next_group) = location.group.checked_add(1)
+            {
+                self.producer.start_group(&mut self.cache, next_group);
+            }
             return;
         }
         self.producer.end_group(&mut self.cache);
@@ -608,6 +615,23 @@ impl FileInputState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropped_datagram_lines_leave_a_group_gap() {
+        let mut track = LocalTrack::new(CacheArgs { depth: 4, max_obj: 2, avg_obj: 2, reserve: 0 });
+        track.datagram = true;
+        track.push_line(b"0", false);
+        track.push_line(b"too large", false);
+        track.push_line(b"also too large", false);
+        track.push_line(b"3", false);
+
+        assert_eq!(track.producer.next(), Location { group: 4, object: 0 });
+        assert!(track.cache.find(Location { group: 1, object: 0 }).is_none());
+        assert!(track.cache.find(Location { group: 2, object: 0 }).is_none());
+        let object = track.cache.find(Location { group: 3, object: 0 }).unwrap();
+        assert_eq!(object.readable_from(0), b"3");
+        assert_eq!(object.properties().get_varint(quiche_moq::wire::property::PRIOR_GROUP_ID_GAP), Some(2));
+    }
 
     fn props(track: &LocalTrack, group: u64, object: u64) -> Vec<LocProperty> {
         let obj = track.cache.find(Location { group, object }).unwrap();
