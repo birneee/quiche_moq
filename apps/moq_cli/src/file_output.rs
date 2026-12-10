@@ -61,6 +61,7 @@ impl OutputKind {
 pub struct FileOutputState {
     file: File,
     kind: OutputKind,
+    pace_fmp4: bool,
     /// Cursor: location of the last object successfully written to `file`.
     last_written: Option<Location>,
     /// Encoded bytes of the object currently being written to `file` — a
@@ -84,7 +85,12 @@ impl FileOutputState {
     /// Without `max_jitter` an object is written once it is the next one cached.
     pub fn new(file: File, kind: OutputKind, max_jitter: Option<Duration>) -> Self {
         let jitter = max_jitter.map(|max| JitterBuffer::new(Duration::ZERO, max));
-        Self { file, kind, last_written: None, buf: Vec::new(), buf_offset: 0, jitter, head: None, due: None }
+        Self { file, kind, pace_fmp4: false, last_written: None, buf: Vec::new(), buf_offset: 0, jitter, head: None, due: None }
+    }
+
+    pub(crate) fn with_fmp4_pacing(mut self, pace: bool) -> Self {
+        self.pace_fmp4 = pace;
+        self
     }
 
     /// When an object waiting for earlier ones is due, see `drain`.
@@ -197,15 +203,19 @@ impl FileOutputState {
                     // becomes unbounded latency; if we're fully caught up (or the
                     // sink just ran dry), play it a touch slower so the next
                     // arrival doesn't immediately stutter.
-                    let backlog = count_after(cache, Some(loc));
-                    let duration = moq_playback::pacing::PacingThresholds::FRAGMENT_BACKLOG
-                        .scale(nominal_duration as f32, backlog as f32) as u32;
-                    *output_decode_time = match prev_decode_time {
-                        Some(_) => *output_decode_time + duration as u64,
-                        None => decode_time,
+                    let (tfdt, duration) = if self.pace_fmp4 {
+                        let backlog = count_after(cache, Some(loc));
+                        let duration = moq_playback::pacing::PacingThresholds::FRAGMENT_BACKLOG
+                            .scale(nominal_duration as f32, backlog as f32) as u32;
+                        *output_decode_time = match prev_decode_time {
+                            Some(_) => *output_decode_time + duration as u64,
+                            None => decode_time,
+                        };
+                        (*output_decode_time, duration)
+                    } else {
+                        (decode_time, nominal_duration)
                     };
                     *prev_decode_time = Some(decode_time);
-                    let tfdt = *output_decode_time;
                     *seq += 1;
                     let is_sync = props.video_frame_marking()
                         .map(|m| m.is_independent())
@@ -323,5 +333,27 @@ mod tests {
         cache.find_mut(loc(1, 0)).unwrap().set_status(ObjectStatus::EndOfGroup);
         out.drain(&cache, None);
         assert_eq!(written(&file), "a\n");
+    }
+
+    #[test]
+    fn fmp4_preserves_timestamps_unless_pacing_is_enabled() {
+        for (pace, expected) in [(false, 43_333), (true, 44_999)] {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let mut out = FileOutputState::new(file.reopen().unwrap(), OutputKind::fmp4(), None)
+                .with_fmp4_pacing(pace);
+            let mut track = crate::local_track::LocalTrack::new(
+                crate::args::CacheArgs { depth: 8, max_obj: 1024, avg_obj: 64, reserve: 0 }, None,
+            );
+            track.codec_config = Some(b"avc1".to_vec());
+            track.push_sample(b"first", true, 10_000, false);
+            out.drain(&track.cache, None);
+            track.push_sample(b"second", false, 43_333, false);
+            out.drain(&track.cache, None);
+
+            let mut demux = crate::fmp4_demux::FMp4Demuxer::new();
+            demux.push(&std::fs::read(file.path()).unwrap());
+            assert_eq!(demux.next_sample().unwrap().decode_time, 10_000);
+            assert_eq!(demux.next_sample().unwrap().decode_time, expected);
+        }
     }
 }

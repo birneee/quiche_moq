@@ -76,3 +76,7 @@ live test pattern as an fMP4 track, `video_client` writes it to stdout.
 $ cargo run -p moq-cli --example video_server
 $ cargo run -p moq-cli --example video_client | ffplay -
 ```
+
+fMP4 output preserves source decode timestamps by default.
+`--pace-fmp4-output` rewrites them based on the cached-object backlog; it
+does not delay writes.
