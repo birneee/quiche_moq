@@ -98,8 +98,8 @@ pub(super) fn setup_from_args(args: &Args) -> ArgSetup {
 }
 
 pub(super) fn build_runner(args: &Args) -> Runner {
-    let server_socket = args.listen.as_ref().map(|l| Socket::bind(format!("0.0.0.0:{}", l.port)).unwrap());
-    let client_socket = server_socket.is_none().then(|| Socket::bind("0.0.0.0:0").unwrap());
+    let server_socket = args.listen.as_ref().map(|l| bind_socket(format!("0.0.0.0:{}", l.port), args.offload).unwrap());
+    let client_socket = server_socket.is_none().then(|| bind_socket("0.0.0.0:0", args.offload).unwrap());
     let local_addr = server_socket.as_ref().or(client_socket.as_ref()).unwrap().local_addr;
 
     if let Some(l) = &args.listen { info!("listening on 0.0.0.0:{}", l.port); }
@@ -164,6 +164,7 @@ pub(super) fn build_runner(args: &Args) -> Runner {
             debug_timestamp: args.debug_timestamp,
             qlog_dir: args.qlog_dir.clone(),
             qlog_level: args.qlog_level,
+            offload: args.offload,
             reconnect: args.reconnect.then(|| (args.clone(), local_addr)),
             pending_reconnects: Vec::new(),
             #[cfg(test)]

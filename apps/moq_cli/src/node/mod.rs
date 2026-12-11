@@ -61,6 +61,11 @@ pub use setup::{run_stoppable, StopHandle};
 
 type Runner = runner::Runner<ConnAppData, AppData, i32>;
 
+fn bind_socket(addr: impl std::net::ToSocketAddrs, offload: bool) -> std::io::Result<Socket> {
+    let disable_offload = !offload;
+    Socket::bind_with_options(addr, disable_offload, false, disable_offload)
+}
+
 /// Sentinel external-event value for the SIGINT/SIGTERM signal source.
 /// Real file descriptors registered via `register_external` are always >= 0.
 const SHUTDOWN_EVENT: i32 = -1;
@@ -185,6 +190,7 @@ struct AppData {
     qlog_dir: Option<std::path::PathBuf>,
     /// `--qlog-level`: gates quiche's own `quic:*` events (see `setup_qlog`).
     qlog_level: crate::QlogLevelArg,
+    offload: bool,
     /// `--reconnect`: args and local address to re-dial upstreams with.
     reconnect: Option<(Args, std::net::SocketAddr)>,
     /// `--reconnect`: upstream URLs to re-dial, and when.

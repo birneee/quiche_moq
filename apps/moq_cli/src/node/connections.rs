@@ -57,13 +57,14 @@ pub(super) fn take_signal_actions(r: &mut Runner) -> HashSet<SigAction> {
 /// Moves each outbound connection to a new local UDP port, like a NAT
 /// rebind. One socket each: quiche ties a path to its local address.
 pub(super) fn migrate_client_connections(r: &mut Runner) {
+    let offload = r.endpoint.app_data().offload;
     let (conns, _) = r.endpoint.mut_conns_and_app_data();
     let client_cids: Vec<_> = conns.iter_mut()
         .filter(|(_, conn)| !conn.conn.is_server())
         .map(|(cid, _)| cid)
         .collect();
     for cid in client_cids {
-        let socket = match Socket::bind("0.0.0.0:0") {
+        let socket = match bind_socket("0.0.0.0:0", offload) {
             Ok(s) => s,
             Err(e) => { error!("migrate: bind new local socket for conn {cid}: {e}"); continue; }
         };
