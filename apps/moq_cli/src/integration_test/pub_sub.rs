@@ -446,7 +446,7 @@ fn relay_multipath_merges_two_upstream_publishers() {
 /// Regression test: a relay must defer its downstream SUBSCRIBE_OK until its
 /// own upstream subscription resolves.
 #[test]
-fn relay_subscribe_ok_deferred_until_upstream_resolves_carries_max_cache_duration() {
+fn relay_subscribe_ok_deferred_until_upstream_resolves_carries_track_timeouts() {
     let origin_port = free_udp_port();
     let relay_port = free_udp_port();
     let (pub_r, pub_w) = make_pipe();
@@ -454,20 +454,12 @@ fn relay_subscribe_ok_deferred_until_upstream_resolves_carries_max_cache_duratio
     let out_path = out_file.path().to_path_buf();
     let track: NamespaceTrackname = "defer--mcd".parse().unwrap();
     let qlog_dir = tempfile::tempdir().unwrap();
-    const MAX_CACHE_DURATION_MS: u64 = 12345;
-    // PUBLISH (used to set max_cache_duration) needs draft 16+; unpinned
-    // nodes cap out at draft 14 (see unknown_namespace_forwarded_upstream).
-    let version: MoqVersionArg = "16".parse().unwrap();
+    let version: MoqVersionArg = "19".parse().unwrap();
 
     let origin_args = Args {
         listen: Some(origin_port.into()),
         setup_version: Some(version),
-        publish: vec![PubArg {
-            target: PubTarget::Track(TrackPattern::Exact(track.clone())),
-            max_cache_duration: Some(MAX_CACHE_DURATION_MS),
-            passive: false,
-            datagram: false,
-        }],
+        publish: vec![format!("{track}#max_cache_duration=12345&object_delivery_timeout=1000&subgroup_delivery_timeout=2000").parse().unwrap()],
         r#in: vec![in_arg(pub_r, &track, b'\n')],
         ..Default::default()
     };
@@ -516,23 +508,16 @@ fn relay_subscribe_ok_deferred_until_upstream_resolves_carries_max_cache_duratio
 
     assert_eq!(output, TEST_LINES, "object delivery must still complete despite the deferred accept");
 
-    fn subscribe_ok_max_cache_duration(v: &serde_json::Value) -> Option<u64> {
-        if v.get("name").and_then(|n| n.as_str()) != Some("moqt:control_message_created") { return None; }
-        let msg = v.get("data")?.get("message")?;
-        if msg.get("type").and_then(|t| t.as_str()) != Some("subscribe_ok") { return None; }
-        msg.get("parameters")?.as_array()?.iter()
-            .find(|p| p.get("name").and_then(|n| n.as_str()) == Some("max_cache_duration"))
-            .and_then(|p| p.get("value"))
-            .and_then(|v| v.as_u64())
-    }
-
     let events = qlog_events(qlog_dir.path());
-    let sent = events.iter().find_map(subscribe_ok_max_cache_duration);
-    assert_eq!(
-        sent, Some(MAX_CACHE_DURATION_MS),
-        "relay's SUBSCRIBE_OK to the subscriber must carry the origin's real max_cache_duration -- \
-         None would mean it answered before its own upstream subscription resolved"
-    );
+    let subscribe_ok = events.iter()
+        .find(|event| event["name"] == "moqt:control_message_created"
+            && event["data"]["message"]["type"] == "subscribe_ok")
+        .expect("relay must send SUBSCRIBE_OK to the subscriber");
+    let params = subscribe_ok["data"]["message"]["parameters"].as_array().unwrap();
+    for (name, value) in [("max_cache_duration", 12345), ("object_delivery_timeout", 1000), ("subgroup_delivery_timeout", 2000)] {
+        assert!(params.iter().any(|param| param["name"] == name && param["value"] == value),
+            "relay's SUBSCRIBE_OK must carry the origin's {name}");
+    }
 }
 
 /// A `#multi` downstream SUBSCRIBE must be accepted once *any* upstream

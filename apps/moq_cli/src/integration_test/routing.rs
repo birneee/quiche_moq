@@ -23,7 +23,7 @@ fn relayed_track_is_rebuilt_after_losing_its_upstream() {
     let origin_a_args = Args {
         listen: Some(port_a.into()),
         setup_version: Some(version),
-        publish: vec![PubArg { target: PubTarget::Track(TrackPattern::Exact(track.clone())), max_cache_duration: None, passive: false, datagram: false }],
+        publish: vec![track.to_string().parse().unwrap()],
         r#in: vec![in_arg(pub_r_a, &track, b'\n')],
         ..Default::default()
     };
@@ -99,7 +99,7 @@ fn unknown_namespace_forwarded_upstream() {
     let origin_args = Args {
         listen: Some(port_a.into()),
         setup_version: Some(version),
-        publish: vec![PubArg { target: PubTarget::Track(TrackPattern::Exact(track.clone())), max_cache_duration: None, passive: false, datagram: false }],
+        publish: vec![track.to_string().parse().unwrap()],
         r#in: vec![in_arg(pub_r, &track, b'\n')],
         ..Default::default()
     };

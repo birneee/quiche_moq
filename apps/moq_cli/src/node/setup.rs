@@ -1,6 +1,8 @@
 //! From arguments to a running `Runner`.
 
 use super::*;
+use quiche_moq::wire::KeyValuePair;
+use quiche_moq::wire::property::{OBJECT_DELIVERY_TIMEOUT, SUBGROUP_DELIVERY_TIMEOUT};
 
 pub fn run(args: Args) {
     let r = build_runner(&args);
@@ -48,7 +50,18 @@ pub(super) fn setup_from_args(args: &Args) -> ArgSetup {
                     continue;
                 };
                 local_tracks.entry(nt.clone())
-                    .or_insert_with(|| LocalTrack::new(args.cache, pa.max_cache_duration))
+                    .or_insert_with(|| {
+                        let mut track = LocalTrack::new(args.cache, pa.max_cache_duration);
+                        for (key, value) in [
+                            (OBJECT_DELIVERY_TIMEOUT, pa.object_delivery_timeout),
+                            (SUBGROUP_DELIVERY_TIMEOUT, pa.subgroup_delivery_timeout),
+                        ] {
+                            if let Some(value) = value {
+                                track.track_properties.insert(KeyValuePair::Varint(key, value));
+                            }
+                        }
+                        track
+                    })
                     .datagram |= pa.datagram;
                 if !pa.passive { active_pub_tracks.push(nt.clone()); }
             }

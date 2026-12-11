@@ -11,6 +11,8 @@ use log::{debug, trace};
 use moq_wire::control_message::ControlMessageEnum;
 #[cfg(feature = "qlog")]
 use moq_wire::control_message::subscribe::LocationFilter;
+#[cfg(feature = "qlog")]
+use moq_wire::property::{OBJECT_DELIVERY_TIMEOUT, SUBGROUP_DELIVERY_TIMEOUT};
 use moq_wire::{FromBytes, RequestId, ResetCode, ToBytes, Version, SETUP_MESSAGE_ID};
 
 use alloc::collections::VecDeque;
@@ -62,6 +64,14 @@ pub(crate) fn cm_qlog_message(cm: &ControlMessageEnum) -> serde_json::Value {
         }
         if let Some(mcd) = som.max_cache_duration() {
             params.push(serde_json::json!({ "name": "max_cache_duration", "value": mcd }));
+        }
+        for (name, key) in [
+            ("object_delivery_timeout", OBJECT_DELIVERY_TIMEOUT),
+            ("subgroup_delivery_timeout", SUBGROUP_DELIVERY_TIMEOUT),
+        ] {
+            if let Some(value) = som.track_properties().get_varint(key) {
+                params.push(serde_json::json!({ "name": name, "value": value }));
+            }
         }
         msg["number_of_parameters"] = params.len().into();
         if !params.is_empty() {

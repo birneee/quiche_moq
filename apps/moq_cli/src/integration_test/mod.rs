@@ -86,7 +86,7 @@ fn out_arg(track: &NamespaceTrackname, file: std::path::PathBuf) -> OutArg {
 
 /// A passive `--pub` entry (standby track buffer, fed via a companion `--in`).
 fn pub_passive_arg(track: &NamespaceTrackname) -> PubArg {
-    PubArg { max_cache_duration: None, passive: true, datagram: false, target: PubTarget::Track(TrackPattern::Exact(track.clone())) }
+    format!("{track}#passive").parse().unwrap()
 }
 
 /// A `--in` entry feeding `track`'s cache from `fd`.
@@ -97,7 +97,7 @@ fn in_arg(fd: i32, track: &NamespaceTrackname, delimiter: u8) -> InArg {
 /// A bare `--pub <NS>` announcement for `track`'s namespace — needed since
 /// `--sub` only picks candidates from announcers or `#upstream`.
 fn announce_ns(track: &NamespaceTrackname) -> PubArg {
-    PubArg { max_cache_duration: None, passive: false, datagram: false, target: PubTarget::Namespace(track.namespace().clone()) }
+    track.namespace().to_string().parse().unwrap()
 }
 
 /// Parses every JSON-SEQ (RFC 7464) record out of every qlog file in `dir`.

@@ -67,6 +67,9 @@ pub struct Args {
     ///     the namespace — pair with `--pub <NS>` for that.
     ///     max_cache_duration=N: MAX_CACHE_DURATION (draft-18 §12.3, ms) in
     ///     SUBSCRIBE_OK — relays must stop forwarding past that age.
+    ///     object_delivery_timeout=N: track-level deadline in ms for each object.
+    ///     subgroup_delivery_timeout=N: track-level deadline in ms for unacknowledged
+    ///     data after a subgroup finishes. Zero disables either delivery timeout.
     ///     datagram: each Object in a datagram (draft-18 §11.3),
     ///     dropped if it doesn't fit one.
     ///   <namespace--*> / *
@@ -627,6 +630,8 @@ pub struct PubArg {
     /// MAX_CACHE_DURATION (MoQT draft-18 §12.3) to advertise for this track,
     /// in milliseconds. Only meaningful for a concrete Track.
     pub max_cache_duration: Option<u64>,
+    pub object_delivery_timeout: Option<u64>,
+    pub subgroup_delivery_timeout: Option<u64>,
     /// Wait to be asked (SUBSCRIBE) rather than actively PUBLISH. Always
     /// `true` for a wildcard Track pattern — there's no such thing as
     /// actively pushing to a pattern.
@@ -730,6 +735,8 @@ impl FromStr for PubArg {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let (rest, params) = FragmentParams::split(s);
         let mut max_cache_duration = None;
+        let mut object_delivery_timeout = None;
+        let mut subgroup_delivery_timeout = None;
         let mut passive = false;
         let mut datagram = false;
         for (key, value) in params.iter() {
@@ -738,11 +745,20 @@ impl FromStr for PubArg {
                     max_cache_duration = Some(require_value(key, value)?.parse::<u64>()
                         .map_err(|_| format!("invalid max_cache_duration {value:?}: expected a non-negative integer"))?);
                 }
+                "object_delivery_timeout" => {
+                    object_delivery_timeout = Some(require_value(key, value)?.parse::<u64>()
+                        .map_err(|_| format!("invalid object_delivery_timeout {value:?}: expected a non-negative integer"))?);
+                }
+                "subgroup_delivery_timeout" => {
+                    subgroup_delivery_timeout = Some(require_value(key, value)?.parse::<u64>()
+                        .map_err(|_| format!("invalid subgroup_delivery_timeout {value:?}: expected a non-negative integer"))?);
+                }
                 "passive" => { reject_value(key, value)?; passive = true; }
                 "datagram" => { reject_value(key, value)?; datagram = true; }
-                _ => return Err(format!("unknown parameter `{key}` (expected: max_cache_duration, passive, datagram)")),
+                _ => return Err(format!("unknown parameter `{key}` (expected: max_cache_duration, object_delivery_timeout, subgroup_delivery_timeout, passive, datagram)")),
             }
         }
+        let has_delivery_timeout = object_delivery_timeout.is_some() || subgroup_delivery_timeout.is_some();
         // If `rest` contains `--`, it's a namespace--track (or pattern); otherwise just a namespace.
         if rest.contains("--") || rest == "*" {
             let pattern: TrackPattern = rest.parse()?;
@@ -750,9 +766,12 @@ impl FromStr for PubArg {
                 if max_cache_duration.is_some() || datagram {
                     return Err("#max_cache_duration= and &datagram require a concrete namespace--track, not a wildcard pattern".into());
                 }
+                if has_delivery_timeout {
+                    return Err("delivery timeouts require a concrete namespace--track, not a wildcard pattern".into());
+                }
                 passive = true;
             }
-            Ok(Self { max_cache_duration, passive, datagram, target: PubTarget::Track(pattern) })
+            Ok(Self { max_cache_duration, object_delivery_timeout, subgroup_delivery_timeout, passive, datagram, target: PubTarget::Track(pattern) })
         } else {
             if passive || datagram {
                 return Err("&passive and &datagram have no effect on a bare namespace".into());
@@ -760,7 +779,10 @@ impl FromStr for PubArg {
             if max_cache_duration.is_some() {
                 return Err("#max_cache_duration= has no effect on a bare namespace".into());
             }
-            Ok(Self { max_cache_duration, passive, datagram, target: PubTarget::Namespace(rest.parse()?) })
+            if has_delivery_timeout {
+                return Err("delivery timeouts require a concrete namespace--track, not a bare namespace".into());
+            }
+            Ok(Self { max_cache_duration, object_delivery_timeout, subgroup_delivery_timeout, passive, datagram, target: PubTarget::Namespace(rest.parse()?) })
         }
     }
 }
@@ -1010,6 +1032,15 @@ mod tests {
     fn pub_arg_with_max_cache_duration() {
         let arg: PubArg = "tos--video#max_cache_duration=200".parse().unwrap();
         assert_eq!(arg.max_cache_duration, Some(200));
+    }
+
+    #[test]
+    fn pub_arg_delivery_timeouts_require_a_concrete_track() {
+        let arg: PubArg = "tos--video#object_delivery_timeout=250&subgroup_delivery_timeout=500".parse().unwrap();
+        assert_eq!(arg.object_delivery_timeout, Some(250));
+        assert_eq!(arg.subgroup_delivery_timeout, Some(500));
+        assert!("tos#object_delivery_timeout=250".parse::<PubArg>().is_err());
+        assert!("tos--*#subgroup_delivery_timeout=500".parse::<PubArg>().is_err());
     }
 
     #[test]

@@ -331,7 +331,7 @@ fn relay_propagates_namespace_announcement_downstream() {
     // Origin: announces the namespace only (no track) to whoever connects in.
     let origin_args = Args {
         listen: Some(port_a.into()),
-        publish: vec![PubArg { target: PubTarget::Namespace(ns.clone()), max_cache_duration: None, passive: false, datagram: false }],
+        publish: vec![ns.to_string().parse().unwrap()],
         ..Default::default()
     };
 
@@ -384,7 +384,7 @@ fn relay_sends_publish_namespace_done_on_publisher_disconnect() {
 
     let origin_args = Args {
         listen: Some(port_a.into()),
-        publish: vec![PubArg { target: PubTarget::Namespace(ns.clone()), max_cache_duration: None, passive: false, datagram: false }],
+        publish: vec![ns.to_string().parse().unwrap()],
         ..Default::default()
     };
     let relay_args = Args {
@@ -760,12 +760,7 @@ fn relay_honors_max_cache_duration_object_expiry() {
     let origin_args = Args {
         listen: Some(origin_port.into()),
         setup_version: Some(version),
-        publish: vec![PubArg {
-            target: PubTarget::Track(TrackPattern::Exact(track.clone())),
-            max_cache_duration: Some(MAX_CACHE_DURATION_MS),
-            passive: false,
-            datagram: false,
-        }],
+        publish: vec![format!("{track}#max_cache_duration={MAX_CACHE_DURATION_MS}").parse().unwrap()],
         r#in: vec![in_arg(pub_r, &track, b'\n')],
         ..Default::default()
     };
