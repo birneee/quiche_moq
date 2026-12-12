@@ -521,4 +521,135 @@ mod tests {
         let durations: Vec<u32> = samples(&file).iter().map(|sample| sample.duration).collect();
         assert_eq!(durations, [0, 20_000, 20_000]);
     }
+
+    #[test]
+    fn reset_after_out_of_order_fin_unblocks_next_keyframe() {
+        use crate::local_track::{TrackStats, cancel_abandoned};
+        use moq_core::test_utils::{next_subscribe, subscribe_response};
+        use moq_loc::{LocProperty, VideoConfig};
+        use quiche_moq::test_utils::{MoqPipe, init_moq_pipe};
+        use quiche_moq::{Config, OutgoingObject, SubscribeOk, SubscribeOptions};
+
+        let mut pipe = init_moq_pipe(Config::pinned(moq_wire::MOQ_VERSION_DRAFT_16));
+        let mut client = pipe.client();
+        let subscription = client
+            .session
+            .subscribe(
+                &"test--video".parse().unwrap(),
+                SubscribeOptions::default(),
+                &mut client.t,
+            )
+            .unwrap();
+        pipe.advance().unwrap();
+        let mut server = pipe.server();
+        let request = next_subscribe(server.session);
+        let publication = server
+            .session
+            .accept_request(request, SubscribeOk::default(), &mut server.t)
+            .unwrap();
+        let alias = publication.track_alias();
+        pipe.advance().unwrap();
+        subscribe_response(pipe.client().session, subscription.request_id())
+            .unwrap()
+            .unwrap();
+
+        let (first, partial, next) = (loc(0, 0), loc(0, 1), loc(1, 0));
+        let mut props = LocProperties::new();
+        props.push(LocProperty::VideoConfig(VideoConfig(b"avc1".to_vec())));
+        let props = props.to_kvps();
+        let send = |pipe: &mut MoqPipe, location, size, bytes: &[u8], keyframe| {
+            let mut server = pipe.server();
+            let object = OutgoingObject {
+                properties: if keyframe { Some(&props) } else { None },
+                ..OutgoingObject::new(location, 0, size)
+            };
+            server
+                .session
+                .send_obj_hdr(alias, object, &mut server.t)
+                .unwrap();
+            assert_eq!(
+                server
+                    .session
+                    .send_obj_pld(alias, location, bytes, &mut server.t)
+                    .unwrap(),
+                bytes.len()
+            );
+        };
+        send(&mut pipe, first, 5, b"first", true);
+        send(&mut pipe, partial, 4, b"ab", false);
+
+        let mut cache = ObjectCache::new(8, 64, 64);
+        let mut intake = moq_session::Intake::new();
+        let mut stats = TrackStats::default();
+        let mut tick = |pipe: &mut MoqPipe, cache: &mut ObjectCache| {
+            pipe.advance().unwrap();
+            let mut client = pipe.client();
+            intake.read(
+                client.session,
+                &mut client.t,
+                alias,
+                cache,
+                moq_wire::Timestamp::now(),
+                &mut |_| {},
+            );
+            for loc in intake.take_abandoned() {
+                cancel_abandoned(cache, &[], &mut stats, loc);
+            }
+        };
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut out = FileOutputState::new(file.reopen().unwrap(), OutputKind::fmp4(OutputTimestamps::Source), None);
+        tick(&mut pipe, &mut cache);
+        out.drain(&cache, &KeyValuePairs::new(), None);
+        assert_eq!(out.last_written, Some(first));
+        assert_eq!(cache.find(partial).unwrap().readable_from(0), b"ab");
+
+        // Lose the remaining payload packet, then deliver the FIN separately.
+        let mut server = pipe.server();
+        assert_eq!(
+            server
+                .session
+                .send_obj_pld(alias, partial, b"cd", &mut server.t)
+                .unwrap(),
+            2
+        );
+        pipe.pipe.server.send(&mut [0u8; 1500]).unwrap();
+        let mut server = pipe.server();
+        server
+            .session
+            .fin_send_subgroup(alias, partial.group, 0, &mut server.t);
+        send(&mut pipe, next, 4, b"next", true);
+        tick(&mut pipe, &mut cache);
+        assert_eq!(
+            cache.find(partial).unwrap().state(),
+            ObjectState::Progressing
+        );
+        assert_eq!(cache.find(next).unwrap().state(), ObjectState::Completed);
+        out.drain(&cache, &KeyValuePairs::new(), None);
+        assert_eq!(out.last_written, Some(first));
+
+        let reset_count = pipe.pipe.client.stats().reset_stream_count_remote;
+        let mut server = pipe.server();
+        server.session.reset_send_subgroup(
+            alias,
+            partial.group,
+            0,
+            moq_wire::ResetCode::DeliveryTimeout,
+            &mut server.t,
+        );
+        tick(&mut pipe, &mut cache);
+        assert_eq!(
+            pipe.pipe.client.stats().reset_stream_count_remote,
+            reset_count + 1
+        );
+        assert_eq!(cache.find(partial).unwrap().state(), ObjectState::Canceled);
+        out.drain(&cache, &KeyValuePairs::new(), None);
+        let mut demux = crate::fmp4_demux::FMp4Demuxer::new();
+        demux.push(&std::fs::read(file.path()).unwrap());
+        for expected in [b"first".as_slice(), b"next"] {
+            let sample = demux.next_sample().unwrap();
+            assert_eq!(sample.data, expected);
+            assert!(sample.is_sync);
+        }
+        assert!(demux.next_sample().is_none());
+    }
 }
