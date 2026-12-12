@@ -22,6 +22,7 @@ use moq_object_cache::{count_after, CachedObjectRef, ObjectCache, ObjectState};
 use moq_playback::{Arrival, JitterBuffer};
 use moq_wire::object::ObjectStatus;
 use crate::fmp4_write;
+use crate::local_track::SAMPLE_DURATION_HEADER_ID;
 use moq_wire::Location;
 
 /// Output format for a subscribed track. Used as both the initial constructor
@@ -38,7 +39,8 @@ pub enum OutputKind {
     FMp4 {
         timescale: u32,
         seq: u32,
-        prev_decode_time: Option<u64>,
+        prev_sample: Option<(Location, u64)>,
+        sample_duration: u32,
         output_decode_time: u64,
         moov_written: bool,
     },
@@ -51,7 +53,7 @@ impl OutputKind {
     pub fn raw() -> Self { Self::Raw }
     pub fn fmp4() -> Self {
         Self::FMp4 {
-            timescale: 1_000_000, seq: 0, prev_decode_time: None,
+            timescale: 1_000_000, seq: 0, prev_sample: None, sample_duration: 0,
             output_decode_time: 0, moov_written: false,
         }
     }
@@ -183,7 +185,7 @@ impl FileOutputState {
                 self.buf.extend_from_slice(payload);
                 self.buf.push(*delimiter);
             }
-            OutputKind::FMp4 { timescale, seq, prev_decode_time, output_decode_time, moov_written } => {
+            OutputKind::FMp4 { timescale, seq, prev_sample, sample_duration, output_decode_time, moov_written } => {
                 if let Some(Timescale(ts)) = props.timescale() { *timescale = ts as u32; }
                 if let Some(cfg) = props.codec_config()
                     && !*moov_written {
@@ -193,9 +195,25 @@ impl FileOutputState {
                     }
                 if *moov_written {
                     let decode_time = props.timestamp().map(|Timestamp(t)| t).unwrap_or(0);
-                    // the gap to the previous sample: its start, and an estimate
-                    // of this one's duration (the next sample isn't known yet)
-                    let nominal_duration = prev_decode_time.map(|p| decode_time.saturating_sub(p) as u32).unwrap_or(0);
+                    let step = prev_sample.map_or(0, |(_, previous)| decode_time.saturating_sub(previous));
+                    let declared = obj.properties().get_varint(SAMPLE_DURATION_HEADER_ID)
+                        .and_then(|duration| u32::try_from(duration).ok())
+                        .filter(|&duration| duration != 0);
+                    let duration = declared.or_else(|| {
+                        // Without source durations, only learn the cadence from consecutive samples.
+                        let (previous, _) = (*prev_sample)?;
+                        let next_group = previous.group.checked_add(1) == Some(loc.group) && loc.object == 0;
+                        let ends_group = next_group && cache.find(previous).is_some_and(|object|
+                            object.end_of_group() && (object.end_of_subgroup() || object.datagram()));
+                        if previous.next() == loc || ends_group {
+                            u32::try_from(step).ok()
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(duration) = duration.filter(|&duration| duration != 0) {
+                        *sample_duration = duration;
+                    }
                     // Nudge the declared fragment duration by how many complete
                     // objects are already cached ahead of this one, waiting to be
                     // written: if the sink is falling behind, play the container's
@@ -203,19 +221,21 @@ impl FileOutputState {
                     // becomes unbounded latency; if we're fully caught up (or the
                     // sink just ran dry), play it a touch slower so the next
                     // arrival doesn't immediately stutter.
-                    let (tfdt, duration) = if self.pace_fmp4 {
-                        let backlog = count_after(cache, Some(loc));
-                        let duration = moq_playback::pacing::PacingThresholds::FRAGMENT_BACKLOG
-                            .scale(nominal_duration as f32, backlog as f32) as u32;
-                        *output_decode_time = match prev_decode_time {
-                            Some(_) => *output_decode_time + duration as u64,
-                            None => decode_time,
-                        };
+                    let backlog = if self.pace_fmp4 { count_after(cache, Some(loc)) } else { 0 };
+                    let factor = self.pace_fmp4.then(|| moq_playback::pacing::PacingThresholds::FRAGMENT_BACKLOG.factor_for(backlog as f32));
+                    let (tfdt, duration) = if let Some(factor) = factor {
+                        let duration = (*sample_duration as f64 * f64::from(factor)) as u32;
+                        if prev_sample.is_some() {
+                            let paced_step = (step as f64 * f64::from(factor)) as u64;
+                            *output_decode_time = output_decode_time.saturating_add(paced_step);
+                        } else {
+                            *output_decode_time = decode_time;
+                        }
                         (*output_decode_time, duration)
                     } else {
-                        (decode_time, nominal_duration)
+                        (decode_time, *sample_duration)
                     };
-                    *prev_decode_time = Some(decode_time);
+                    *prev_sample = Some((loc, decode_time));
                     *seq += 1;
                     let is_sync = props.video_frame_marking()
                         .map(|m| m.is_independent())
@@ -345,9 +365,9 @@ mod tests {
                 crate::args::CacheArgs { depth: 8, max_obj: 1024, avg_obj: 64, reserve: 0 }, None,
             );
             track.codec_config = Some(b"avc1".to_vec());
-            track.push_sample(b"first", true, 10_000, false);
+            track.push_sample(b"first", true, 10_000, 0, false);
             out.drain(&track.cache, None);
-            track.push_sample(b"second", false, 43_333, false);
+            track.push_sample(b"second", false, 43_333, 0, false);
             out.drain(&track.cache, None);
 
             let mut demux = crate::fmp4_demux::FMp4Demuxer::new();
@@ -356,4 +376,64 @@ mod tests {
             assert_eq!(demux.next_sample().unwrap().decode_time, expected);
         }
     }
+
+    #[test]
+    fn fmp4_keeps_source_durations_across_a_timestamp_gap() {
+        let mut input = tempfile::tempfile().unwrap();
+        input.write_all(&fmp4_write::ftyp()).unwrap();
+        input.write_all(&fmp4_write::moov(&[(90_000, b"avc1")])).unwrap();
+        for (index, dts, duration) in [(1, 0, 1500), (2, 720_000, 2250), (3, 722_250, 1500)] {
+            input.write_all(&fmp4_write::fragment(index, 1, dts, duration, true, b"frame")).unwrap();
+        }
+        std::io::Seek::rewind(&mut input).unwrap();
+        let mut input = crate::local_track::FileInputState::new(input, "test--video".parse().unwrap(), b'\n');
+        let mut track = crate::local_track::LocalTrack::new(
+            crate::args::CacheArgs { depth: 8, max_obj: 1024, avg_obj: 64, reserve: 0 }, None,
+        );
+        assert!(input.drain_into(&mut track, false));
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut out = FileOutputState::new(file.reopen().unwrap(), OutputKind::fmp4(), None);
+        out.drain(&track.cache, None);
+        let mut demux = crate::fmp4_demux::FMp4Demuxer::new();
+        demux.push(&std::fs::read(file.path()).unwrap());
+        for (dts, duration) in [(0, 16_666), (8_000_000, 25_000), (8_025_000, 16_666)] {
+            let sample = demux.next_sample().unwrap();
+            assert_eq!((sample.decode_time, sample.duration), (dts, duration));
+        }
+        assert!(demux.next_sample().is_none());
+    }
+
+    #[test]
+    fn fmp4_reuses_the_last_duration_across_a_legacy_object_gap() {
+        use moq_loc::{LocProperty, VideoConfig};
+
+        let mut cache = ObjectCache::new(8, 64, 64);
+        for (location, dts) in [(loc(0, 0), 0), (loc(0, 1), 16_666), (loc(8, 0), 8_000_000)] {
+            let now = moq_wire::Timestamp::now();
+            let mut props = LocProperties::new();
+            props.push(LocProperty::Timestamp(Timestamp(dts)));
+            if location.object == 0 {
+                props.push(LocProperty::VideoConfig(VideoConfig(b"avc1".to_vec())));
+            }
+            let mut new = NewObject::new(location, 1, now);
+            new.properties = props.to_kvps();
+            cache.begin(new).unwrap();
+            let mut object = cache.find_mut(location).unwrap();
+            object.unfilled().copy_from_slice(b"x");
+            object.advance_write_pos(1);
+            object.note_completed(now);
+        }
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut out = FileOutputState::new(file.reopen().unwrap(), OutputKind::fmp4(), None);
+        out.drain(&cache, None);
+        let mut demux = crate::fmp4_demux::FMp4Demuxer::new();
+        demux.push(&std::fs::read(file.path()).unwrap());
+        assert_eq!(demux.next_sample().unwrap().duration, 0);
+        assert_eq!(demux.next_sample().unwrap().duration, 16_666);
+        let recovery = demux.next_sample().unwrap();
+        assert_eq!((recovery.decode_time, recovery.duration), (8_000_000, 16_666));
+    }
+
 }

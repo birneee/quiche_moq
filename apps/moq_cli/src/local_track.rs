@@ -41,6 +41,9 @@ fn unix_now_us() -> u64 {
 /// - private ID, ignored by unaware receivers
 pub(crate) const PUBLISH_TIME_HEADER_ID: VarintKey = VarintKey::new(0xA000);
 
+/// Application-specific object property: fMP4 sample duration in LoC timestamp units.
+pub(crate) const SAMPLE_DURATION_HEADER_ID: VarintKey = VarintKey::new(0x3800);
+
 pub(crate) struct LocalTrack {
     pub(crate) cache: ObjectCache,
     /// MoQ subscriptions feeding this cache — empty for a purely local
@@ -188,7 +191,7 @@ impl LocalTrack {
         }
     }
 
-    pub(crate) fn push_sample(&mut self, payload: &[u8], is_sync: bool, decode_time_us: u64, embed_publish_time: bool) {
+    pub(crate) fn push_sample(&mut self, payload: &[u8], is_sync: bool, decode_time_us: u64, duration_us: u64, embed_publish_time: bool) {
         let new_group = if self.group_interval_us > 0 {
             decode_time_us >= self.group_start_time_us + self.group_interval_us
         } else {
@@ -217,6 +220,9 @@ impl LocalTrack {
             }
 
         let mut properties = props.to_kvps();
+        if duration_us != 0 {
+            properties.insert(KeyValuePair::Varint(SAMPLE_DURATION_HEADER_ID, duration_us));
+        }
         if embed_publish_time {
             properties.insert(KeyValuePair::Varint(PUBLISH_TIME_HEADER_ID, unix_now_us()));
         }
@@ -580,10 +586,13 @@ impl FileInputState {
                     local.timescale = ti.timescale;
                     local.codec_config = Some(cfg.clone());
                 }
-                let timescale = local.timescale.max(1) as u64;
+                let timescale = u128::from(local.timescale.max(1));
+                let to_us = |ticks: u128| u64::try_from(ticks * 1_000_000 / timescale).unwrap_or(u64::MAX);
                 while let Some(s) = demuxer.next_sample() {
-                    let us = (s.decode_time * 1_000_000) / timescale;
-                    local.push_sample(&s.data, s.is_sync, us, embed_timestamps);
+                    let start = u128::from(s.decode_time);
+                    let us = to_us(start);
+                    let duration_us = to_us(start + u128::from(s.duration)) - us;
+                    local.push_sample(&s.data, s.is_sync, us, duration_us, embed_timestamps);
                 }
             }
             FileInputKind::LineDelimited { delimiter, line_buf } => {
@@ -638,7 +647,7 @@ mod tests {
     fn only_first_object_has_timescale() {
         let mut track = LocalTrack::new(CacheArgs { depth: 16, max_obj: 64, avg_obj: 16, reserve: 0 });
         for i in 0..3 {
-            track.push_sample(b"frame", i == 0, i * 1000, false);
+            track.push_sample(b"frame", i == 0, i * 1000, 0, false);
         }
         assert!(props(&track, 0, 0).iter().any(|p| matches!(p, LocProperty::Timescale(_))));
         assert!(!props(&track, 0, 1).iter().any(|p| matches!(p, LocProperty::Timescale(_))));
@@ -650,7 +659,7 @@ mod tests {
         let mut track = LocalTrack::new(CacheArgs { depth: 16, max_obj: 64, avg_obj: 16, reserve: 0 });
         track.codec_config = Some(b"avc1config".to_vec());
         for i in 0..6 {
-            track.push_sample(b"frame", i % 3 == 0, i * 1000, false);
+            track.push_sample(b"frame", i % 3 == 0, i * 1000, 0, false);
         }
         assert!(has_config(&track, 0, 0));
         assert!(has_config(&track, 1, 0));
@@ -662,7 +671,7 @@ mod tests {
     fn video_group_starts_at_sync_sample() {
         let mut track = LocalTrack::new(CacheArgs { depth: 16, max_obj: 64, avg_obj: 16, reserve: 0 });
         for (i, sync) in [true, false, false, true, false, true].into_iter().enumerate() {
-            track.push_sample(b"frame", sync, i as u64 * 1000, false);
+            track.push_sample(b"frame", sync, i as u64 * 1000, 0, false);
         }
         assert_eq!(groups(&track), [0, 0, 0, 1, 1, 2]);
     }
@@ -673,7 +682,7 @@ mod tests {
         let mut track = LocalTrack::new(CacheArgs { depth: 256, max_obj: 64, avg_obj: 16, reserve: 0 });
         track.group_interval_us = 1_000_000;
         for i in 0..150u64 {
-            track.push_sample(b"frame", true, i * 20_000, false);
+            track.push_sample(b"frame", true, i * 20_000, 0, false);
         }
         let groups = groups(&track);
         assert_eq!(groups.iter().filter(|&&g| g == 0).count(), 50, "1 s of 20 ms frames");

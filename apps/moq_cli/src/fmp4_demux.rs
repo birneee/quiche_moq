@@ -22,6 +22,7 @@ pub struct TrackInfo {
 
 pub struct Sample {
     pub decode_time: u64,
+    pub duration: u32,
     pub is_sync: bool,
     pub data: Vec<u8>,
 }
@@ -288,6 +289,7 @@ impl FMp4Demuxer {
                 if end > data.len() { break; }
                 self.pending_samples.push_back(Sample {
                     decode_time,
+                    duration: s.duration,
                     is_sync: s.is_sync,
                     data: data[pos..end].to_vec(),
                 });
