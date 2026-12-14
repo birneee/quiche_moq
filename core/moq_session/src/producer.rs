@@ -58,6 +58,8 @@ impl Producer {
     /// The next object of the current Group, complete: where it is. Evicts the oldest objects for it, see
     /// `ObjectCache::begin`.
     pub fn push(&mut self, cache: &mut ObjectCache, payload: &[u8], produced: Produced) -> Result<Location, BeginError> {
+        // TODO an object of another Publisher Priority than the earlier ones of its Subgroup is cached silently: a
+        // Subgroup has a single one (draft-ietf-moq-transport-19 §7), return an error instead
         let Produced { subgroup_id, publisher_priority, mut properties, received_at, datagram } = produced;
         let location = self.next;
         if location.object == 0 && self.gap > 0 {

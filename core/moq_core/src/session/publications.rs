@@ -110,6 +110,8 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
             .filter(|&(_, next)| next <= object_id)
             .max_by_key(|&(_, next)| next)
             .map(|(sid, _)| sid);
+        // TODO an object of another Publisher Priority than its Subgroup's stream goes on it with the stream's, silently:
+        // a Subgroup has a single one (draft-ietf-moq-transport-19 §7), return an error instead
         // the publisher's timeouts of the subgroup: of the stream it goes on, of another one open for it, else this
         // is its first object (draft-ietf-moq-transport-19 §8)
         let of_subgroup = continuing.or(open.first().copied()).and_then(|sid| out_streams.get(&sid)).map(|stream| stream.publisher_timeouts);

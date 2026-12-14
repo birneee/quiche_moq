@@ -31,11 +31,9 @@ pub struct Serving {
     /// Header sent, payload not all out yet, each with its Subgroup ID. How much is out is `moq_core`'s
     /// (`obj_pld_remaining`).
     in_flight: Vec<(Location, u64)>,
-    /// Looked at, to be started, in scheduling order: its Subgroup is busy or backpressured, the transport took
+    /// Looked at, to be started, in the order to start them: the stream of its Subgroup is busy, the transport took
     /// no more, a datagram is still arriving, or it is canceled and may be restarted.
     waiting: Vec<Candidate>,
-    /// Headers backpressured by the transport, by (Group ID, Subgroup ID, Object ID).
-    blocked_headers: BTreeSet<(u64, u64, u64)>,
     /// All sent while its Subgroup's end was not known, each with its Subgroup ID: its stream is ended once the
     /// cache knows, or left to a later object of the Subgroup.
     awaiting_fin: Vec<(Location, u64)>,
@@ -77,6 +75,11 @@ impl Candidate {
         let on_stream = !object.datagram();
         let subgroup_id = if on_stream { object.subgroup_id() } else { 0 };
         Self { publisher_priority: object.publisher_priority(), group_rank: group_rank(location.group, descending), on_stream, subgroup_id, location, arrival }
+    }
+
+    /// Group, Subgroup and Object ID: in the order of its Subgroup's stream.
+    fn in_subgroup(&self) -> (u64, u64, u64) {
+        (self.location.group, self.subgroup_id, self.location.object)
     }
 }
 
@@ -363,32 +366,28 @@ impl Serving {
         if self.waiting.len() > known {
             self.waiting.sort_unstable();
         }
-        self.blocked_headers.retain(|&(group, subgroup, object)| {
-            let location = Location { group, object };
-            self.range.contains(location) &&
-                cache.find(location).is_some_and(|object| !object.datagram() && object.subgroup_id() == subgroup && object.state() != ObjectState::Canceled)
-        });
         let mut progress = false;
         let mut blocked = 0;
+        // Objects on streams yet to start, by Group, Subgroup and Object ID: a later one of a Subgroup waits for them
+        // whatever its priority, the stream carries them in order (draft-ietf-moq-transport-19 §2.2). A canceled one
+        // holds back none, its stream was reset before it went out (the exception of §2.2).
+        let mut unstarted: BTreeSet<_> = self.waiting.iter()
+            .filter(|candidate| candidate.on_stream && cache.find(candidate.location).is_some_and(|object| object.state() != ObjectState::Canceled))
+            .map(Candidate::in_subgroup)
+            .collect();
         for candidate in core::mem::take(&mut self.waiting) {
             let live = candidate.arrival >= live_from;
+            let key = candidate.in_subgroup();
             let Some(object) = cache.find(candidate.location) else {
                 debug!("track {alias}: {:?} was evicted before it was sent", candidate.location);
                 self.missed += u64::from(live);
+                unstarted.remove(&key);
                 continue;
             };
-            let Location { group, object: id } = candidate.location;
-            let subgroup = object.subgroup_id();
-            let key = (group, subgroup, id);
-            // A smaller header could fit first, even on the same stream. Remember blocked headers across
-            // rounds so a newly queued object with a different priority cannot overtake one either.
-            if blocked >= BLOCKED_STARTS || (!object.datagram() && self.blocked_headers.range((group, subgroup, 0)..key).next().is_some()) {
-                self.waiting.push(candidate);
-                continue;
-            }
-            let start = self.start(&object, session, t, alias);
+            let held = candidate.on_stream && unstarted.range((key.0, key.1, 0)..key).next().is_some();
+            let start = if blocked < BLOCKED_STARTS && !held { self.start(&object, session, t, alias) } else { Start::Wait };
             if matches!(start, Start::Done | Start::Expired) {
-                self.blocked_headers.remove(&key);
+                unstarted.remove(&key);
             }
             match start {
                 Start::Expired => {
@@ -399,7 +398,6 @@ impl Serving {
                 Start::Done => (progress, blocked) = (true, 0),
                 Start::Wait => self.waiting.push(candidate),
                 Start::Blocked => {
-                    self.blocked_headers.insert(key);
                     self.waiting.push(candidate);
                     blocked += 1;
                 }
@@ -471,6 +469,8 @@ impl Serving {
             // its subgroup already ended downstream: can't be sent any more
             Err(Error::ObjectFiltered | Error::SubgroupFinished) => Start::Done,
             // also `Done`: the transport itself can't write now, e.g. mid path migration
+            // TODO a header is written whole: one larger than the transport ever takes at once is never sent, and
+            // holds back the later objects of its Subgroup until it expires
             Err(Error::Done | Error::InsufficientCapacity) => {
                 debug!("track {alias} backpressure on stream open, retrying");
                 Start::Blocked
@@ -656,6 +656,7 @@ mod tests {
 
     #[test]
     fn a_blocked_header_holds_only_later_objects_of_its_subgroup() {
+        // a later object of a higher priority, as the cache allows, waits as well
         for later_priority in [128, 7] {
             let mut served = Served::with_version(8, MOQ_VERSION_DRAFT_19);
             let mut serving = Serving::new();
@@ -666,9 +667,9 @@ mod tests {
             fold(&mut served.cache, first, 1, b"a");
 
             let streams_before = served.p.server_t.priorities.len();
-            served.p.server_t.max_atomic_write = 16;
+            served.p.server_t.stream_capacity = 16;
             assert!(!served.forward(&mut serving));
-            // The subgroup stream opened, but its first object header did not fit.
+            // the subgroup stream opened, its first object header did not fit
             assert_eq!(served.p.server_t.priorities.len(), streams_before + 1);
             assert!(served.order.is_empty());
 
@@ -680,12 +681,31 @@ mod tests {
             assert_eq!(served.arrived(), [(independent, b"c".to_vec()), (datagram, b"d".to_vec())]);
             assert!(!served.forward(&mut serving));
 
-            served.p.server_t.max_atomic_write = usize::MAX;
-            assert!(served.forward(&mut serving));
+            served.p.server_t.stream_capacity = usize::MAX;
+            while served.forward(&mut serving) {}
             assert_eq!(served.order, [datagram, independent, first, later]);
             assert_eq!(served.arrived(), [(first, b"a".to_vec()), (later, b"b".to_vec()), (independent, b"c".to_vec()), (datagram, b"d".to_vec())]);
             assert_eq!(served.p.server_t.priorities.len(), streams_before + 2, "one stream per subgroup");
         }
+    }
+
+    #[test]
+    fn a_later_object_does_not_wait_for_a_canceled_one() {
+        let mut served = Served::with_version(8, MOQ_VERSION_DRAFT_19);
+        let mut serving = Serving::new();
+        let (first, later) = (loc(0, 0), loc(0, 1));
+        let properties = [KeyValuePair::Bytes(BytesKey::new(0x3f), std::vec![0; 32])].into_iter().collect();
+        let object = NewObject { properties, ..NewObject::new(first, 2, Timestamp::default()) };
+        begin_or_join(&mut served.cache, object).unwrap();
+        fold(&mut served.cache, first, 1, b"a");
+        served.p.server_t.stream_capacity = 16;
+        assert!(!served.forward(&mut serving));
+
+        served.cache.find_mut(first).unwrap().cancel();
+        served.put(later, 0, b"b", true);
+        served.p.server_t.stream_capacity = usize::MAX;
+        assert!(served.forward(&mut serving));
+        assert_eq!(served.order, [later]);
     }
 
     #[test]

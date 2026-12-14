@@ -549,6 +549,8 @@ pub fn begin_or_join(cache: &mut ObjectCache, object: NewObject) -> Result<(), J
 }
 
 fn join(cache: &mut ObjectCache, object: NewObject) -> Result<(), JoinError> {
+    // TODO an object of another Publisher Priority than a cached one of its Subgroup is a malformed track as well
+    // (draft-ietf-moq-transport-19 §2.4.2 condition 1): `JoinError::Mismatch`, not cached
     if let Some(existing) = cache.find(object.location) {
         let mismatch = existing.payload_len() != object.payload_len
             || existing.subgroup_id() != object.subgroup_id
