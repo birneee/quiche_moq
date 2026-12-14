@@ -80,6 +80,8 @@ pub struct MockTransport {
     pub stopped: HashSet<u64>,
     /// The peer's stream limit is reached: opening streams fails.
     pub streams_blocked: bool,
+    /// Largest atomic stream write currently accepted, regardless of stream.
+    pub max_atomic_write: usize,
 }
 
 impl MockTransport {
@@ -93,6 +95,7 @@ impl MockTransport {
             priorities: HashMap::new(),
             stopped: HashSet::new(),
             streams_blocked: false,
+            max_atomic_write: usize::MAX,
         }
     }
 
@@ -150,6 +153,9 @@ impl Transport for MockTransport {
     }
 
     fn send_stream_if_capacity(&mut self, stream_id: u64, data: &[u8], fin: bool) -> core::result::Result<usize, StreamError> {
+        if data.len() > self.max_atomic_write {
+            return Err(StreamError::InsufficientCapacity);
+        }
         self.send_stream(stream_id, data, fin)
     }
 

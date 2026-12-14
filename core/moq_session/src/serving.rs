@@ -1,6 +1,6 @@
 //! A cache to a subscription of a session.
 
-use alloc::vec::Vec;
+use alloc::{collections::BTreeSet, vec::Vec};
 
 use log::{debug, error};
 use moq_core::wire::{GroupOrder, Location, ResetCode, TrackAlias};
@@ -31,9 +31,11 @@ pub struct Serving {
     /// Header sent, payload not all out yet, each with its Subgroup ID. How much is out is `moq_core`'s
     /// (`obj_pld_remaining`).
     in_flight: Vec<(Location, u64)>,
-    /// Looked at, to be started, in the order to start them: the stream of its Subgroup is busy, the transport took
+    /// Looked at, to be started, in scheduling order: its Subgroup is busy or backpressured, the transport took
     /// no more, a datagram is still arriving, or it is canceled and may be restarted.
     waiting: Vec<Candidate>,
+    /// Headers backpressured by the transport, by (Group ID, Subgroup ID, Object ID).
+    blocked_headers: BTreeSet<(u64, u64, u64)>,
     /// All sent while its Subgroup's end was not known, each with its Subgroup ID: its stream is ended once the
     /// cache knows, or left to a later object of the Subgroup.
     awaiting_fin: Vec<(Location, u64)>,
@@ -361,6 +363,11 @@ impl Serving {
         if self.waiting.len() > known {
             self.waiting.sort_unstable();
         }
+        self.blocked_headers.retain(|&(group, subgroup, object)| {
+            let location = Location { group, object };
+            self.range.contains(location) &&
+                cache.find(location).is_some_and(|object| !object.datagram() && object.subgroup_id() == subgroup && object.state() != ObjectState::Canceled)
+        });
         let mut progress = false;
         let mut blocked = 0;
         for candidate in core::mem::take(&mut self.waiting) {
@@ -370,7 +377,19 @@ impl Serving {
                 self.missed += u64::from(live);
                 continue;
             };
-            let start = if blocked < BLOCKED_STARTS { self.start(&object, session, t, alias) } else { Start::Wait };
+            let Location { group, object: id } = candidate.location;
+            let subgroup = object.subgroup_id();
+            let key = (group, subgroup, id);
+            // A smaller header could fit first, even on the same stream. Remember blocked headers across
+            // rounds so a newly queued object with a different priority cannot overtake one either.
+            if blocked >= BLOCKED_STARTS || (!object.datagram() && self.blocked_headers.range((group, subgroup, 0)..key).next().is_some()) {
+                self.waiting.push(candidate);
+                continue;
+            }
+            let start = self.start(&object, session, t, alias);
+            if matches!(start, Start::Done | Start::Expired) {
+                self.blocked_headers.remove(&key);
+            }
             match start {
                 Start::Expired => {
                     debug!("track {alias}: {:?} of subgroup {} is older than the delivery timeout or cache duration, not sent", candidate.location, candidate.subgroup_id);
@@ -380,6 +399,7 @@ impl Serving {
                 Start::Done => (progress, blocked) = (true, 0),
                 Start::Wait => self.waiting.push(candidate),
                 Start::Blocked => {
+                    self.blocked_headers.insert(key);
                     self.waiting.push(candidate);
                     blocked += 1;
                 }
@@ -478,7 +498,7 @@ mod tests {
     use std::vec::Vec;
 
     use moq_core::test_utils::{init_mock_pipe, subscribed_track, MockPipe};
-    use moq_core::wire::MOQ_VERSION_DRAFT_16;
+    use moq_core::wire::{BytesKey, KeyValuePair, Version, MOQ_VERSION_DRAFT_16, MOQ_VERSION_DRAFT_19};
     use moq_core::{Config, Timestamp};
     use moq_object_cache::{begin_or_join, fold, NewObject};
 
@@ -497,13 +517,17 @@ mod tests {
         cache: ObjectCache,
         intake: Intake,
         received: ObjectCache,
-        /// the objects in the order their streams were opened
+        /// the order in which the subscriber received object headers or datagrams
         order: Vec<Location>,
     }
 
     impl Served {
         fn new(max_objects: usize) -> Self {
-            let mut p = init_mock_pipe(Config::pinned(MOQ_VERSION_DRAFT_16));
+            Self::with_version(max_objects, MOQ_VERSION_DRAFT_16)
+        }
+
+        fn with_version(max_objects: usize, version: Version) -> Self {
+            let mut p = init_mock_pipe(Config::pinned(version));
             let alias = subscribed_track(&mut p);
             Self { p, alias, cache: ObjectCache::new(max_objects, 64, 64), intake: Intake::new(), received: ObjectCache::new(64, 64, 64), order: Vec::new() }
         }
@@ -628,6 +652,53 @@ mod tests {
         fold(&mut served.cache, loc(0, 0), 4, b"cd");
         served.forward(&mut serving);
         assert_eq!(served.arrived(), [(loc(0, 0), b"abcd".to_vec()), (loc(0, 1), b"x".to_vec())]);
+    }
+
+    #[test]
+    fn a_blocked_header_holds_only_later_objects_of_its_subgroup() {
+        for later_priority in [128, 7] {
+            let mut served = Served::with_version(8, MOQ_VERSION_DRAFT_19);
+            let mut serving = Serving::new();
+            let (first, later, independent, datagram) = (loc(0, 0), loc(0, 1), loc(0, 2), loc(0, 3));
+            let properties = [KeyValuePair::Bytes(BytesKey::new(0x3f), std::vec![0; 32])].into_iter().collect();
+            let object = NewObject { properties, publisher_priority: 128, ..NewObject::new(first, 1, Timestamp::default()) };
+            begin_or_join(&mut served.cache, object).unwrap();
+            fold(&mut served.cache, first, 1, b"a");
+
+            let streams_before = served.p.server_t.priorities.len();
+            served.p.server_t.max_atomic_write = 16;
+            assert!(!served.forward(&mut serving));
+            // The subgroup stream opened, but its first object header did not fit.
+            assert_eq!(served.p.server_t.priorities.len(), streams_before + 1);
+            assert!(served.order.is_empty());
+
+            served.put_at_priority(later, 0, later_priority, b"b", true);
+            served.put(independent, 1, b"c", true);
+            moq_object_cache::put_datagram(&mut served.cache, datagram, 255, false, Default::default(), Default::default(), b"d", Timestamp::default()).unwrap();
+            assert!(served.forward(&mut serving));
+            assert_eq!(served.order, [datagram, independent]);
+            assert_eq!(served.arrived(), [(independent, b"c".to_vec()), (datagram, b"d".to_vec())]);
+            assert!(!served.forward(&mut serving));
+
+            served.p.server_t.max_atomic_write = usize::MAX;
+            assert!(served.forward(&mut serving));
+            assert_eq!(served.order, [datagram, independent, first, later]);
+            assert_eq!(served.arrived(), [(first, b"a".to_vec()), (later, b"b".to_vec()), (independent, b"c".to_vec()), (datagram, b"d".to_vec())]);
+            assert_eq!(served.p.server_t.priorities.len(), streams_before + 2, "one stream per subgroup");
+        }
+    }
+
+    #[test]
+    fn an_earlier_object_arriving_after_a_later_header_uses_another_stream() {
+        let mut served = Served::with_version(8, MOQ_VERSION_DRAFT_19);
+        let mut serving = Serving::new();
+        let streams_before = served.p.server_t.priorities.len();
+        served.put(loc(0, 1), 0, b"b", false);
+        assert!(served.forward(&mut serving));
+        served.put(loc(0, 0), 0, b"a", false);
+        assert!(served.forward(&mut serving));
+        assert_eq!(served.order, [loc(0, 1), loc(0, 0)]);
+        assert_eq!(served.p.server_t.priorities.len(), streams_before + 2);
     }
 
     #[test]
