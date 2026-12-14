@@ -114,6 +114,8 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
         // a Subgroup has a single one (draft-ietf-moq-transport-19 §7), return an error instead
         // the publisher's timeouts of the subgroup: of the stream it goes on, of another one open for it, else this
         // is its first object (draft-ietf-moq-transport-19 §8)
+        // TODO "first" is the first sent: of a relay starting mid-subgroup, or on another stream for out-of-order
+        // objects, it isn't the subgroup's first, whose timeouts alone override the track's (§8)
         let of_subgroup = continuing.or(open.first().copied()).and_then(|sid| out_streams.get(&sid)).map(|stream| stream.publisher_timeouts);
         let publisher_timeouts = of_subgroup.unwrap_or_else(|| DeliveryTimeouts::of_properties(&ext));
         track.check_sendable(publisher_timeouts, received_at, *now)?;

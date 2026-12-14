@@ -88,6 +88,8 @@ impl OutTrack {
     }
 
     /// Shortest of the timeouts that expire an object, if any: checked against its receipt.
+    // TODO MAX_CACHE_DURATION only forbids starting to forward an object (draft-ietf-moq-transport-19 §12.3), but
+    // this also resets a stream mid-object and, before draft 18, after its FIN: keep it out of the stream deadlines
     pub(crate) fn expiry_timeout(&self, subgroup: DeliveryTimeouts) -> Option<Duration> {
         [self.timeouts(subgroup).object, self.max_cache_duration].into_iter().flatten().min()
     }

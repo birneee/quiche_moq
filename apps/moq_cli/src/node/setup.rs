@@ -1,8 +1,6 @@
 //! From arguments to a running `Runner`.
 
 use super::*;
-use quiche_moq::wire::KeyValuePair;
-use quiche_moq::wire::property::{OBJECT_DELIVERY_TIMEOUT, SUBGROUP_DELIVERY_TIMEOUT};
 
 pub fn run(args: Args) {
     let r = build_runner(&args);
@@ -49,19 +47,9 @@ pub(super) fn setup_from_args(args: &Args) -> ArgSetup {
                     pub_passive_wildcards.push(pattern.clone());
                     continue;
                 };
+                // TODO a second `--pub` of the same track keeps the first one's Track Properties, silently
                 local_tracks.entry(nt.clone())
-                    .or_insert_with(|| {
-                        let mut track = LocalTrack::new(args.cache, pa.max_cache_duration);
-                        for (key, value) in [
-                            (OBJECT_DELIVERY_TIMEOUT, pa.object_delivery_timeout),
-                            (SUBGROUP_DELIVERY_TIMEOUT, pa.subgroup_delivery_timeout),
-                        ] {
-                            if let Some(value) = value {
-                                track.track_properties.insert(KeyValuePair::Varint(key, value));
-                            }
-                        }
-                        track
-                    })
+                    .or_insert_with(|| LocalTrack { track_properties: pa.track_properties.clone(), ..LocalTrack::new(args.cache) })
                     .datagram |= pa.datagram;
                 if !pa.passive { active_pub_tracks.push(nt.clone()); }
             }
@@ -72,7 +60,7 @@ pub(super) fn setup_from_args(args: &Args) -> ArgSetup {
     // whether it's also --pub'd. No #file= means stdin.
     for ia in &args.r#in {
         local_tracks.entry(ia.track.clone())
-            .or_insert_with(|| LocalTrack::new(args.cache, None));
+            .or_insert_with(|| LocalTrack::new(args.cache));
         let path = ia.file.as_deref().unwrap_or(std::path::Path::new("-"));
         let file = open_input(path);
         let fd = file.as_raw_fd();
@@ -96,7 +84,7 @@ pub(super) fn setup_from_args(args: &Args) -> ArgSetup {
     let mut file_output_fds: Vec<RawFd> = Vec::new();
     for oa in &args.out {
         let track = local_tracks.entry(oa.track.clone())
-            .or_insert_with(|| LocalTrack::new(args.cache, None));
+            .or_insert_with(|| LocalTrack::new(args.cache));
         let path = oa.file.as_deref().unwrap_or(std::path::Path::new("-"));
         let file = open_output(path);
         let fd = file.as_raw_fd();

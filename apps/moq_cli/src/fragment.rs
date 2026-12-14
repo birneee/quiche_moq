@@ -108,3 +108,9 @@ pub fn reject_value(key: &str, value: Option<&str>) -> Result<(), String> {
 pub fn require_value<'a>(key: &str, value: Option<&'a str>) -> Result<&'a str, String> {
     value.ok_or_else(|| format!("parameter `{key}` requires a value (`{key}=<value>`)"))
 }
+
+/// The value of a parameter `key=N`, a non-negative integer.
+pub fn require_u64(key: &str, value: Option<&str>) -> Result<u64, String> {
+    let value = require_value(key, value)?;
+    value.parse().map_err(|_| format!("invalid {key} {value:?}: expected a non-negative integer"))
+}

@@ -52,7 +52,7 @@ pub(crate) struct LocalTrack {
     pub(crate) pending_subscribes: Vec<PendingSubscribe>,
     /// The Track Properties, sent to subscribers and applied to what they are sent: of a relayed track the
     /// ones its publisher sent last, passed on as they are (draft-ietf-moq-transport-19 §2.5), else
-    /// MAX_CACHE_DURATION from `--pub`'s `max_cache_duration=`.
+    /// the ones of `--pub`, see `PubArg::track_properties`.
     pub(crate) track_properties: KeyValuePairs,
     /// The Largest Location the publishers of a relayed track told in SUBSCRIBE_OK: published, though the
     /// cache may hold nothing of it.
@@ -165,13 +165,13 @@ impl LocalTrack {
         Some(moq_core::Timestamp::now() - std::time::Duration::from_millis(max_cache_duration))
     }
 
-    pub(crate) fn new(cache: CacheArgs, max_cache_duration: Option<u64>) -> Self {
+    pub(crate) fn new(cache: CacheArgs) -> Self {
         Self {
             cache: Self::cache(cache),
             subscriptions: Vec::new(),
             aliases: Vec::new(),
             pending_subscribes: Vec::new(),
-            track_properties: max_cache_duration.map(|ms| KeyValuePair::Varint(MAX_CACHE_DURATION, ms)).into_iter().collect(),
+            track_properties: KeyValuePairs::new(),
             upstream_largest: None,
             file_outputs: Vec::new(),
             timescale: 1_000_000,
@@ -619,7 +619,7 @@ mod tests {
     /// A relayed track fills what a subscriber's earlier start asks for, not what Forward 1 alone does.
     #[test]
     fn an_earlier_start_is_filled_forward_alone_is_not() {
-        let mut track = LocalTrack::new(CacheArgs { depth: 16, max_obj: 64, avg_obj: 16, reserve: 0 }, None);
+        let mut track = LocalTrack::new(CacheArgs { depth: 16, max_obj: 64, avg_obj: 16, reserve: 0 });
         track.relayed = true;
         let (cid, request_id) = (ClientId::default(), RequestId(0));
         track.aliases.push(LocalAliasState {
@@ -636,7 +636,7 @@ mod tests {
 
     #[test]
     fn only_first_object_has_timescale() {
-        let mut track = LocalTrack::new(CacheArgs { depth: 16, max_obj: 64, avg_obj: 16, reserve: 0 }, None);
+        let mut track = LocalTrack::new(CacheArgs { depth: 16, max_obj: 64, avg_obj: 16, reserve: 0 });
         for i in 0..3 {
             track.push_sample(b"frame", i == 0, i * 1000, false);
         }
@@ -647,7 +647,7 @@ mod tests {
     /// A subscriber joining at any group start gets the codec config.
     #[test]
     fn codec_config_only_on_group_start() {
-        let mut track = LocalTrack::new(CacheArgs { depth: 16, max_obj: 64, avg_obj: 16, reserve: 0 }, None);
+        let mut track = LocalTrack::new(CacheArgs { depth: 16, max_obj: 64, avg_obj: 16, reserve: 0 });
         track.codec_config = Some(b"avc1config".to_vec());
         for i in 0..6 {
             track.push_sample(b"frame", i % 3 == 0, i * 1000, false);
@@ -660,7 +660,7 @@ mod tests {
 
     #[test]
     fn video_group_starts_at_sync_sample() {
-        let mut track = LocalTrack::new(CacheArgs { depth: 16, max_obj: 64, avg_obj: 16, reserve: 0 }, None);
+        let mut track = LocalTrack::new(CacheArgs { depth: 16, max_obj: 64, avg_obj: 16, reserve: 0 });
         for (i, sync) in [true, false, false, true, false, true].into_iter().enumerate() {
             track.push_sample(b"frame", sync, i as u64 * 1000, false);
         }
@@ -670,7 +670,7 @@ mod tests {
     /// Audio has no sync samples, groups are cut by decode time instead.
     #[test]
     fn audio_group_every_interval() {
-        let mut track = LocalTrack::new(CacheArgs { depth: 256, max_obj: 64, avg_obj: 16, reserve: 0 }, None);
+        let mut track = LocalTrack::new(CacheArgs { depth: 256, max_obj: 64, avg_obj: 16, reserve: 0 });
         track.group_interval_us = 1_000_000;
         for i in 0..150u64 {
             track.push_sample(b"frame", true, i * 20_000, false);

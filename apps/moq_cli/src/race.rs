@@ -395,7 +395,7 @@ mod tests {
     /// in-order readers until it is evicted.
     #[test]
     fn demoted_participant_cancels_partial_objects() {
-        let mut track = LocalTrack::new(crate::args::CacheArgs { depth: 8, max_obj: 64, avg_obj: 16, reserve: 0 }, None);
+        let mut track = LocalTrack::new(crate::args::CacheArgs { depth: 8, max_obj: 64, avg_obj: 16, reserve: 0 });
         let loc = Location { group: 0, object: 0 };
         track.cache.begin(NewObject::new(loc, 4, Default::default())).unwrap();
         let mut loser = TrackSubscription::new(1, false, SubscribeOptions::default());
@@ -413,7 +413,7 @@ mod tests {
     #[test]
     fn probe_race_never_settles_on_unreachable_forwarder() {
         let nt: NamespaceTrackname = "ns--track".parse().unwrap();
-        let mut track = LocalTrack::new(crate::args::CacheArgs { depth: 8, max_obj: 64, avg_obj: 16, reserve: 0 }, None);
+        let mut track = LocalTrack::new(crate::args::CacheArgs { depth: 8, max_obj: 64, avg_obj: 16, reserve: 0 });
         let mut leader = TrackSubscription::new(1, false, SubscribeOptions::default());
         leader.race = true;
         track.subscriptions.push(leader);
@@ -436,7 +436,7 @@ mod tests {
     #[test]
     fn settle_keeps_leader_when_winner_cannot_forward() {
         let nt: NamespaceTrackname = "ns--track".parse().unwrap();
-        let mut track = LocalTrack::new(crate::args::CacheArgs { depth: 8, max_obj: 64, avg_obj: 16, reserve: 0 }, None);
+        let mut track = LocalTrack::new(crate::args::CacheArgs { depth: 8, max_obj: 64, avg_obj: 16, reserve: 0 });
         let mut leader = TrackSubscription::new(1, false, SubscribeOptions::default());
         leader.race = true;
         leader.request_id = Some(RequestId(0));
@@ -462,7 +462,7 @@ mod tests {
     /// older stalled one from another source.
     #[test]
     fn race_starts_at_the_leaders_first_partial_object() {
-        let mut track = LocalTrack::new(crate::args::CacheArgs { depth: 8, max_obj: 64, avg_obj: 16, reserve: 0 }, None);
+        let mut track = LocalTrack::new(crate::args::CacheArgs { depth: 8, max_obj: 64, avg_obj: 16, reserve: 0 });
         let loc = |object| Location { group: 0, object };
         for object in 0..3 {
             track.cache.begin(NewObject::new(loc(object), 4, Default::default())).unwrap();
@@ -490,7 +490,7 @@ mod tests {
     #[test]
     fn data_race_times_out() {
         let nt: NamespaceTrackname = "ns--track".parse().unwrap();
-        let mut track = LocalTrack::new(crate::args::CacheArgs { depth: 8, max_obj: 64, avg_obj: 16, reserve: 0 }, None);
+        let mut track = LocalTrack::new(crate::args::CacheArgs { depth: 8, max_obj: 64, avg_obj: 16, reserve: 0 });
         let active = |deadline| ActiveRace {
             target: Location { group: 0, object: 0 },
             participants: HashMap::new(),

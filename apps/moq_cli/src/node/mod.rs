@@ -218,7 +218,7 @@ fn publish_status(r: &mut Runner) {
 
 impl AppData {
     fn new_local_track(&self) -> LocalTrack {
-        LocalTrack::new(self.cache, None)
+        LocalTrack::new(self.cache)
     }
 }
 
@@ -346,7 +346,7 @@ mod tests {
 
     #[test]
     fn resume_location_is_first_incomplete_object() {
-        let mut track = LocalTrack::new(crate::args::CacheArgs { depth: 8, max_obj: 64, avg_obj: 16, reserve: 0 }, None);
+        let mut track = LocalTrack::new(crate::args::CacheArgs { depth: 8, max_obj: 64, avg_obj: 16, reserve: 0 });
         assert_eq!(track.resume_location(), None);
 
         let location = |object| Location { group: 0, object };
@@ -383,7 +383,7 @@ mod tests {
 
     #[test]
     fn abandoned_object_survives_while_another_source_fills_it() {
-        let mut track = LocalTrack::new(crate::args::CacheArgs { depth: 8, max_obj: 64, avg_obj: 16, reserve: 0 }, None);
+        let mut track = LocalTrack::new(crate::args::CacheArgs { depth: 8, max_obj: 64, avg_obj: 16, reserve: 0 });
         let shared = Location { group: 0, object: 0 };
         let done = Location { group: 0, object: 1 };
         for loc in [shared, done] {

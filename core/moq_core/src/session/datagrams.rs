@@ -27,6 +27,8 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
         let OutgoingDatagram { location, publisher_priority, end_of_group, status, properties, received_at, payload } = object;
         let version = self.effective_version();
         let track = self.out_tracks.get(&track_alias).filter(|track| !track.ended).ok_or(Error::TrackEnded)?;
+        // TODO for a datagram the SUBGROUP_DELIVERY_TIMEOUT acts as the OBJECT_DELIVERY_TIMEOUT, the smaller applies
+        // (draft-ietf-moq-transport-19 §8): only the latter is checked
         track.check_sendable(DeliveryTimeouts::default(), received_at, self.now)?;
         if !track.object_filter.passes(&FilteredObject { subgroup_id: None, object_id: location.object, publisher_priority, properties }) {
             return Err(Error::ObjectFiltered);

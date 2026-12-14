@@ -78,7 +78,7 @@ pub(super) fn sync_sub_track_templates(ad: &mut AppData) {
         };
         if candidates.is_empty() { continue; }
         let local = ad.local_tracks.entry(t.track.clone())
-            .or_insert_with(|| LocalTrack::new(cache, None));
+            .or_insert_with(|| LocalTrack::new(cache));
         // lost every source: resume at the first incomplete object
         // - complete objects after it come again, deduplicated by the cache
         let resume = local.subscriptions.is_empty().then(|| local.resume_location()).flatten();

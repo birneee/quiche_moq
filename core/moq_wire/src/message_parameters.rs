@@ -353,6 +353,8 @@ const PROPERTY_PARAMS: [(VarintKey, Param); 4] = [
 ];
 
 /// Track Properties as the parameters of drafts up to 15, those a draft lacks are left out.
+// TODO those left out are never advertised and the caller doesn't learn of it, e.g. a SUBGROUP_DELIVERY_TIMEOUT
+// before draft 18: return them, or an error
 pub(crate) fn properties_as_params(properties: &KeyValuePairs, params: &mut MessageParams, version: Version) {
     for (key, param) in PROPERTY_PARAMS {
         if let Some(v) = properties.get_varint(key) && param.ty(version).is_some() {

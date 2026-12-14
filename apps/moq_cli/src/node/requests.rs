@@ -406,7 +406,7 @@ pub(super) fn send_active_publishes(r: &mut Runner) {
             for apt in entry.iter_mut() {
                 if apt.request_id.is_none() {
                     let local = ad.local_tracks.entry(apt.track.clone())
-                        .or_insert_with(|| LocalTrack::new(cache, None));
+                        .or_insert_with(|| LocalTrack::new(cache));
                     let largest = local.largest();
                     let options = PublishOptions { largest_location: largest, ..PublishOptions::default() };
                     match moq.session.publish_track(apt.track.clone(), local.track_properties.clone(), options, &mut moq.t) {
@@ -467,7 +467,7 @@ pub(super) fn answer_publish(cid: ClientId, moq: &mut MoqHandle, handles: &mut H
         }
         let cache = ad.cache;
         let local = ad.local_tracks.entry(nt.clone())
-            .or_insert_with(|| LocalTrack::new(cache, None));
+            .or_insert_with(|| LocalTrack::new(cache));
         // draft-ietf-moq-transport-19 §9.2: Forward 1 if a subscriber has it; without subscribers too,
         // cached for later ones, Forward 0 only while all are paused (a relay MAY pause until there are some, §9.5)
         // the SUBSCRIBEs held for this publisher are its subscribers too
