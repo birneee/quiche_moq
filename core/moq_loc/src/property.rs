@@ -26,6 +26,23 @@ pub struct Timestamp(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timescale(pub u64);
 
+impl Timescale {
+    /// Microseconds, the Timestamp being wall-clock time since the Unix epoch.
+    pub const WALL_CLOCK: Self = Self(1_000_000);
+
+    /// The units of an object's Timestamp (§2.3.1): its Timescale, else its track's as a Track Property (scope Track,
+    /// §6.1), else [`Self::WALL_CLOCK`]. `None` for a Timescale of 0, which has no unit.
+    pub fn of(object: &LocProperties, track_properties: &KeyValuePairs) -> Option<Self> {
+        let timescale = object.timescale().or_else(|| track_properties.get_varint(TIMESCALE_ID).map(Self)).unwrap_or(Self::WALL_CLOCK);
+        (timescale.0 != 0).then_some(timescale)
+    }
+
+    /// `value` of units `self` in units `to`.
+    pub fn convert(self, value: u64, to: Self) -> u64 {
+        u64::try_from(u128::from(value) * u128::from(to.0) / u128::from(self.0)).unwrap_or(u64::MAX)
+    }
+}
+
 /// Video frame marking flags per [RFC 9626] (§2.3.2.2).
 ///
 /// Carries the raw RFC 9626 frame-marking bytes as sent on the wire (1-4
@@ -270,6 +287,18 @@ impl LocProperties {
 mod tests {
     use super::*;
     use moq_wire::{MOQ_VERSION_DRAFT_16, Version};
+
+    #[test]
+    fn timescale_of_the_object_else_the_track_else_wall_clock() {
+        let mut object = LocProperties::new();
+        let track: KeyValuePairs = [KeyValuePair::Varint(TIMESCALE_ID, 90_000)].into_iter().collect();
+        assert_eq!(Timescale::of(&object, &KeyValuePairs::new()), Some(Timescale::WALL_CLOCK));
+        assert_eq!(Timescale::of(&object, &track), Some(Timescale(90_000)));
+        object.push(LocProperty::Timescale(Timescale(48_000)));
+        assert_eq!(Timescale::of(&object, &track), Some(Timescale(48_000)));
+        assert_eq!(Timescale::of(&LocProperties::new(), &[KeyValuePair::Varint(TIMESCALE_ID, 0)].into_iter().collect()), None);
+        assert_eq!(Timescale(90_000).convert(90_000, Timescale::WALL_CLOCK), 1_000_000);
+    }
 
     fn roundtrip(props: &LocProperties, version: Version) -> LocProperties {
         // as object properties

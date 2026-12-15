@@ -15,15 +15,20 @@
 
 use std::fs::File;
 use std::io::Write;
+use std::str::FromStr;
 use std::time::{Duration, Instant};
 
+use log::warn;
 use moq_loc::{LocProperties, Timescale, Timestamp};
-use moq_object_cache::{count_after, CachedObjectRef, ObjectCache, ObjectState};
+use moq_object_cache::{CachedObjectRef, ObjectCache, ObjectState};
 use moq_playback::{Arrival, JitterBuffer};
 use moq_wire::object::ObjectStatus;
 use crate::fmp4_write;
 use crate::local_track::SAMPLE_DURATION_HEADER_ID;
-use moq_wire::Location;
+use moq_wire::{KeyValuePairs, Location};
+
+/// The timescale of an fMP4 output: microseconds.
+const MICROS: u32 = Timescale::WALL_CLOCK.0 as u32;
 
 /// Output format for a subscribed track. Used as both the initial constructor
 /// argument and the running state — `Auto` resolves to `FMp4` or `Lines` on
@@ -35,14 +40,18 @@ pub enum OutputKind {
     Auto { delimiter: u8 },
     /// Raw concatenated payloads — no framing, no delimiter.
     Raw,
-    /// Reconstruct an fMP4 container (ftyp + moov + mdat) from LoC headers.
+    /// Reconstruct an fMP4 container (ftyp + moov + mdat) from LoC headers, its times in µs (`MICROS`).
     FMp4 {
-        timescale: u32,
+        timestamps: OutputTimestamps,
         seq: u32,
+        /// The location and source decode time of the sample written last.
         prev_sample: Option<(Location, u64)>,
         sample_duration: u32,
-        output_decode_time: u64,
         moov_written: bool,
+        /// When the first sample was written, for `OutputTimestamps::Immediate`.
+        first_written: Option<Instant>,
+        /// The decode time written last with `OutputTimestamps::Immediate`.
+        written_decode_time: u64,
     },
     /// Append `delimiter` after each object payload.
     Lines { delimiter: u8 },
@@ -51,20 +60,41 @@ pub enum OutputKind {
 impl OutputKind {
     pub fn auto(delimiter: u8) -> Self { Self::Auto { delimiter } }
     pub fn raw() -> Self { Self::Raw }
-    pub fn fmp4() -> Self {
-        Self::FMp4 {
-            timescale: 1_000_000, seq: 0, prev_sample: None, sample_duration: 0,
-            output_decode_time: 0, moov_written: false,
-        }
+    pub fn fmp4(timestamps: OutputTimestamps) -> Self {
+        Self::FMp4 { timestamps, seq: 0, prev_sample: None, sample_duration: 0, moov_written: false, first_written: None, written_decode_time: 0 }
     }
     pub fn lines(delimiter: u8) -> Self { Self::Lines { delimiter } }
+}
+
+/// The decode timestamps of an fMP4 output. None delays a write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputTimestamps {
+    /// The source material's, from each object's LoC Timestamp.
+    Source,
+    /// When each sample is written, so a player plays it immediately.
+    Immediate,
+}
+// TODO a playout buffer smoothing network jitter: an output holding objects for a target delay, releasing each by
+//  its source timestamp and a little faster or slower to keep the level of those held, written with Immediate
+//  timestamps. Rewriting timestamps by the objects waiting to be written can't: a player reading promptly lets none
+//  wait, the buffer is the player's, which moq_cli can't see
+
+impl FromStr for OutputTimestamps {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "source" => Ok(Self::Source),
+            "immediate" => Ok(Self::Immediate),
+            _ => Err(format!("unknown timestamps {s:?}: expected source, immediate")),
+        }
+    }
 }
 
 pub struct FileOutputState {
     file: File,
     kind: OutputKind,
-    pace_fmp4: bool,
-    /// Cursor: location of the last object successfully written to `file`.
+    /// Cursor: location of the last object written to `file` or passed over.
     last_written: Option<Location>,
     /// Encoded bytes of the object currently being written to `file` — a
     /// copy taken at `stage_object()` time, since the upstream cache may
@@ -87,12 +117,7 @@ impl FileOutputState {
     /// Without `max_jitter` an object is written once it is the next one cached.
     pub fn new(file: File, kind: OutputKind, max_jitter: Option<Duration>) -> Self {
         let jitter = max_jitter.map(|max| JitterBuffer::new(Duration::ZERO, max));
-        Self { file, kind, pace_fmp4: false, last_written: None, buf: Vec::new(), buf_offset: 0, jitter, head: None, due: None }
-    }
-
-    pub(crate) fn with_fmp4_pacing(mut self, pace: bool) -> Self {
-        self.pace_fmp4 = pace;
-        self
+        Self { file, kind, last_written: None, buf: Vec::new(), buf_offset: 0, jitter, head: None, due: None }
     }
 
     /// When an object waiting for earlier ones is due, see `drain`.
@@ -105,7 +130,7 @@ impl FileOutputState {
     /// exhausted, or the next object waits for earlier ones (`due`); `start` is
     /// where the subscriptions begin, the first object expected.
     /// Call on every WRITABLE event, after every cache push, and once due.
-    pub fn drain(&mut self, cache: &ObjectCache, start: Option<Location>) {
+    pub fn drain(&mut self, cache: &ObjectCache, track_properties: &KeyValuePairs, start: Option<Location>) {
         self.due = None;
         drain_pending(&self.file, &mut self.buf, &mut self.buf_offset);
         if !self.buf.is_empty() { return; }
@@ -116,7 +141,7 @@ impl FileOutputState {
                 _ => break,
             };
             let loc = obj.location();
-            if let Some(due) = self.wait(cache, &obj, start) {
+            if let Some(due) = self.wait(cache, track_properties, &obj, start) {
                 self.due = Some(due);
                 return;
             }
@@ -128,7 +153,7 @@ impl FileOutputState {
             // delimiter for content that was never actually received.
             // An Object Status without payload, e.g. End of Group, has no content either.
             if obj.state() != ObjectState::Canceled && obj.status() == ObjectStatus::Normal {
-                self.stage_object(obj, cache);
+                self.stage_object(obj, cache, track_properties);
             }
             self.last_written = Some(loc);
 
@@ -139,7 +164,7 @@ impl FileOutputState {
 
     /// When `obj`, the next cached object, is due while an object before it may still arrive, `None` to write it
     /// now: without a maximum jitter, if it is the first one expected, or once the jitter buffer plays it.
-    fn wait(&mut self, cache: &ObjectCache, obj: &CachedObjectRef<'_>, start: Option<Location>) -> Option<Instant> {
+    fn wait(&mut self, cache: &ObjectCache, track_properties: &KeyValuePairs, obj: &CachedObjectRef<'_>, start: Option<Location>) -> Option<Instant> {
         let jitter = self.jitter.as_ref()?;
         let loc = obj.location();
         let expected = self.last_written.map(Location::next).or(start)?;
@@ -151,7 +176,7 @@ impl FileOutputState {
             Some(head) if head.0 == loc => head,
             _ => {
                 let arrived = obj.completed_at().map_or_else(Instant::now, moq_wire::Timestamp::instant);
-                *self.head.insert((loc, jitter.arrived(obj.properties(), arrived), arrived))
+                *self.head.insert((loc, jitter.arrived(obj.properties(), track_properties, arrived), arrived))
             }
         };
         let now = Instant::now();
@@ -165,14 +190,14 @@ impl FileOutputState {
 
     /// Copies `obj`'s payload out of `cache` (which may evict it before a
     /// blocking sink finishes draining `buf`) and encodes it into `buf`.
-    fn stage_object(&mut self, obj: CachedObjectRef<'_>, cache: &ObjectCache) {
+    fn stage_object(&mut self, obj: CachedObjectRef<'_>, cache: &ObjectCache, track_properties: &KeyValuePairs) {
         let loc = obj.location();
         let payload = obj.readable_from(0);
         let props = LocProperties::from_kvps(obj.properties());
 
         if let OutputKind::Auto { delimiter } = self.kind {
             self.kind = if props.codec_config().is_some() {
-                OutputKind::fmp4()
+                OutputKind::fmp4(OutputTimestamps::Source)
             } else {
                 OutputKind::Lines { delimiter }
             };
@@ -185,66 +210,69 @@ impl FileOutputState {
                 self.buf.extend_from_slice(payload);
                 self.buf.push(*delimiter);
             }
-            OutputKind::FMp4 { timescale, seq, prev_sample, sample_duration, output_decode_time, moov_written } => {
-                if let Some(Timescale(ts)) = props.timescale() { *timescale = ts as u32; }
+            OutputKind::FMp4 { timestamps, seq, prev_sample, sample_duration, moov_written, first_written, written_decode_time } => {
+                // the units of its Timestamp and sample duration (draft-ietf-moq-loc-04 §2.3.1), written in µs
+                let Some(units) = Timescale::of(&props, track_properties) else {
+                    warn!("{loc:?}: Timescale 0 gives its Timestamp no unit, left out of the fMP4");
+                    return;
+                };
+                let micros = |value| units.convert(value, Timescale::WALL_CLOCK);
                 if let Some(cfg) = props.codec_config()
                     && !*moov_written {
                         self.buf.extend_from_slice(&fmp4_write::ftyp());
-                        self.buf.extend_from_slice(&fmp4_write::moov(&[(*timescale, cfg)]));
+                        self.buf.extend_from_slice(&fmp4_write::moov(&[(MICROS, cfg)]));
                         *moov_written = true;
                     }
                 if *moov_written {
-                    let decode_time = props.timestamp().map(|Timestamp(t)| t).unwrap_or(0);
-                    let step = prev_sample.map_or(0, |(_, previous)| decode_time.saturating_sub(previous));
-                    let declared = obj.properties().get_varint(SAMPLE_DURATION_HEADER_ID)
-                        .and_then(|duration| u32::try_from(duration).ok())
-                        .filter(|&duration| duration != 0);
-                    let duration = declared.or_else(|| {
-                        // Without source durations, only learn the cadence from consecutive samples.
-                        let (previous, _) = (*prev_sample)?;
-                        let next_group = previous.group.checked_add(1) == Some(loc.group) && loc.object == 0;
-                        let ends_group = next_group && cache.find(previous).is_some_and(|object|
-                            object.end_of_group() && (object.end_of_subgroup() || object.datagram()));
-                        if previous.next() == loc || ends_group {
-                            u32::try_from(step).ok()
-                        } else {
-                            None
-                        }
+                    let previous_decode_time = prev_sample.map(|(_, decode_time)| decode_time);
+                    let decode_time = props.timestamp().map(|Timestamp(t)| micros(t)).unwrap_or_else(|| {
+                        let after_previous = previous_decode_time.map_or(0, |previous| previous + u64::from(*sample_duration));
+                        warn!("{loc:?}: no LoC Timestamp, decode time {after_previous} µs taken, the previous sample's end");
+                        after_previous
                     });
-                    if let Some(duration) = duration.filter(|&duration| duration != 0) {
-                        *sample_duration = duration;
-                    }
-                    // Nudge the declared fragment duration by how many complete
-                    // objects are already cached ahead of this one, waiting to be
-                    // written: if the sink is falling behind, play the container's
-                    // timeline a touch faster to drain the backlog before it
-                    // becomes unbounded latency; if we're fully caught up (or the
-                    // sink just ran dry), play it a touch slower so the next
-                    // arrival doesn't immediately stutter.
-                    let backlog = if self.pace_fmp4 { count_after(cache, Some(loc)) } else { 0 };
-                    let factor = self.pace_fmp4.then(|| moq_playback::pacing::PacingThresholds::FRAGMENT_BACKLOG.factor_for(backlog as f32));
-                    let (tfdt, duration) = if let Some(factor) = factor {
-                        let duration = (*sample_duration as f64 * f64::from(factor)) as u32;
-                        if prev_sample.is_some() {
-                            let paced_step = (step as f64 * f64::from(factor)) as u64;
-                            *output_decode_time = output_decode_time.saturating_add(paced_step);
-                        } else {
-                            *output_decode_time = decode_time;
+                    let step = previous_decode_time.map_or(0, |previous| decode_time.saturating_sub(previous));
+                    // 0 declares none
+                    let declared = obj.properties().get_varint(SAMPLE_DURATION_HEADER_ID).map(micros).filter(|&duration| duration != 0);
+                    // without the source's duration the cadence, learned from consecutive samples only
+                    let learned = prev_sample.filter(|&(previous, _)| follows(cache, previous, loc)).map(|_| step);
+                    if let Some(duration) = declared.or(learned).filter(|&duration| duration != 0) {
+                        match u32::try_from(duration) {
+                            Ok(duration) => *sample_duration = duration,
+                            Err(_) => warn!("{loc:?}: sample duration {duration} exceeds fMP4's 32 bits, the previous one kept"),
                         }
-                        (*output_decode_time, duration)
-                    } else {
-                        (decode_time, *sample_duration)
+                    }
+                    let tfdt = match timestamps {
+                        OutputTimestamps::Source => decode_time,
+                        OutputTimestamps::Immediate => {
+                            let since_first = first_written.map_or(0, |first| u64::try_from(first.elapsed().as_micros()).unwrap_or(u64::MAX));
+                            first_written.get_or_insert_with(Instant::now);
+                            // increasing, though a backlog is written within the same µs
+                            *written_decode_time = match previous_decode_time {
+                                Some(_) => since_first.max(written_decode_time.saturating_add(1)),
+                                None => since_first,
+                            };
+                            *written_decode_time
+                        }
                     };
                     *prev_sample = Some((loc, decode_time));
                     *seq += 1;
                     let is_sync = props.video_frame_marking()
                         .map(|m| m.is_independent())
                         .unwrap_or_else(|| props.codec_config().is_some());
-                    self.buf.extend_from_slice(&fmp4_write::fragment(*seq, 1, tfdt, duration, is_sync, payload));
+                    self.buf.extend_from_slice(&fmp4_write::fragment(*seq, 1, tfdt, *sample_duration, is_sync, payload));
                 }
             }
         }
     }
+}
+
+/// Whether `loc` comes right after `previous` in the track: the next object of its group, or the first of the next
+/// group once `previous` ended its group, by its flags or an End of Group status right after it. Not across a gap
+/// declared by Prior Object ID Gap, whose objects don't exist but whose time passed.
+fn follows(cache: &ObjectCache, previous: Location, loc: Location) -> bool {
+    let ended_by_flags = || cache.find(previous).is_some_and(|object| object.end_of_group() && (object.end_of_subgroup() || object.datagram()));
+    let ended_by_status = || cache.find(previous.next()).is_some_and(|object| object.status() == ObjectStatus::EndOfGroup);
+    previous.next() == loc || (loc == Location { group: previous.group + 1, object: 0 } && (ended_by_flags() || ended_by_status()))
 }
 
 fn drain_pending(mut file: &File, buf: &mut Vec<u8>, buf_offset: &mut usize) {
@@ -261,43 +289,87 @@ fn drain_pending(mut file: &File, buf: &mut Vec<u8>, buf_offset: &mut usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fmp4_demux::{FMp4Demuxer, Sample};
+    use crate::local_track::LocalTrack;
+    use moq_loc::{LocProperty, VideoConfig};
     use moq_object_cache::NewObject;
 
     fn loc(group: u64, object: u64) -> Location {
         Location { group, object }
     }
 
-    /// A complete single-object group, its end known.
-    fn put_group(cache: &mut ObjectCache, group: u64, payload: &[u8]) {
-        let location = loc(group, 0);
-        cache.begin(NewObject::new(location, payload.len(), moq_wire::Timestamp::now())).unwrap();
+    /// Begins `new` in `cache` with `payload`, complete.
+    fn put_object(cache: &mut ObjectCache, new: NewObject, payload: &[u8]) {
+        let location = new.location;
+        cache.begin(new).unwrap();
         let mut object = cache.find_mut(location).unwrap();
         object.unfilled().copy_from_slice(payload);
         object.advance_write_pos(payload.len());
         object.note_completed(moq_wire::Timestamp::now());
+    }
+
+    /// A complete single-object group, its end known.
+    fn put_group(cache: &mut ObjectCache, group: u64, payload: &[u8]) {
+        let location = loc(group, 0);
+        put_object(cache, NewObject::new(location, payload.len(), moq_wire::Timestamp::now()), payload);
         cache.mark_end_of_subgroup(location);
         cache.mark_end_of_group(location);
     }
 
-    fn output(max_jitter: Option<Duration>) -> (FileOutputState, tempfile::NamedTempFile) {
+    /// A LoC video object of one byte, the first of a group with the codec config.
+    fn put_video(cache: &mut ObjectCache, location: Location, timestamp: Option<u64>) {
+        let mut properties = LocProperties::new();
+        if let Some(timestamp) = timestamp {
+            properties.push(LocProperty::Timestamp(Timestamp(timestamp)));
+        }
+        if location.object == 0 {
+            properties.push(LocProperty::VideoConfig(VideoConfig(b"avc1".to_vec())));
+        }
+        let new = NewObject { properties: properties.to_kvps(), ..NewObject::new(location, 1, moq_wire::Timestamp::now()) };
+        put_object(cache, new, b"x");
+    }
+
+    fn output(kind: OutputKind, max_jitter: Option<Duration>) -> (FileOutputState, tempfile::NamedTempFile) {
         let file = tempfile::NamedTempFile::new().unwrap();
-        (FileOutputState::new(file.reopen().unwrap(), OutputKind::lines(b'\n'), max_jitter), file)
+        (FileOutputState::new(file.reopen().unwrap(), kind, max_jitter), file)
+    }
+
+    fn lines(max_jitter: Option<Duration>) -> (FileOutputState, tempfile::NamedTempFile) {
+        output(OutputKind::lines(b'\n'), max_jitter)
     }
 
     fn written(file: &tempfile::NamedTempFile) -> String {
         String::from_utf8(std::fs::read(file.path()).unwrap()).unwrap()
     }
 
+    /// A publisher's track of fMP4 samples.
+    fn video_track() -> LocalTrack {
+        let mut track = LocalTrack::new(crate::args::CacheArgs { depth: 8, max_obj: 1024, avg_obj: 64, reserve: 0 });
+        track.codec_config = Some(b"avc1".to_vec());
+        track
+    }
+
+    /// The samples of the fMP4 written to `file`.
+    fn samples(file: &tempfile::NamedTempFile) -> Vec<Sample> {
+        let mut demux = FMp4Demuxer::new();
+        demux.push(&std::fs::read(file.path()).unwrap());
+        std::iter::from_fn(|| demux.next_sample()).collect()
+    }
+
+    fn decode_times(file: &tempfile::NamedTempFile) -> Vec<u64> {
+        samples(file).iter().map(|sample| sample.decode_time).collect()
+    }
+
     /// Without a maximum jitter, an object arriving after a later one was written is dropped.
     #[test]
     fn without_jitter_a_late_object_is_dropped() {
         let mut cache = ObjectCache::new(8, 64, 64);
-        let (mut out, file) = output(None);
+        let (mut out, file) = lines(None);
         put_group(&mut cache, 0, b"a");
         put_group(&mut cache, 2, b"c");
-        out.drain(&cache, Some(loc(0, 0)));
+        out.drain(&cache, &KeyValuePairs::new(), Some(loc(0, 0)));
         put_group(&mut cache, 1, b"b");
-        out.drain(&cache, Some(loc(0, 0)));
+        out.drain(&cache, &KeyValuePairs::new(), Some(loc(0, 0)));
         assert_eq!(written(&file), "a\nc\n");
     }
 
@@ -305,14 +377,14 @@ mod tests {
     #[test]
     fn with_jitter_an_object_waits_for_earlier_ones() {
         let mut cache = ObjectCache::new(8, 64, 64);
-        let (mut out, file) = output(Some(Duration::from_secs(10)));
+        let (mut out, file) = lines(Some(Duration::from_secs(10)));
         put_group(&mut cache, 0, b"a");
         put_group(&mut cache, 2, b"c");
-        out.drain(&cache, Some(loc(0, 0)));
+        out.drain(&cache, &KeyValuePairs::new(), Some(loc(0, 0)));
         assert_eq!(written(&file), "a\n");
         assert!(out.due().is_some_and(|due| due > Instant::now()));
         put_group(&mut cache, 1, b"b");
-        out.drain(&cache, Some(loc(0, 0)));
+        out.drain(&cache, &KeyValuePairs::new(), Some(loc(0, 0)));
         assert_eq!(written(&file), "a\nb\nc\n");
         assert_eq!(out.due(), None);
     }
@@ -321,12 +393,12 @@ mod tests {
     #[test]
     fn the_first_object_expected_is_the_start() {
         let mut cache = ObjectCache::new(8, 64, 64);
-        let (mut out, file) = output(Some(Duration::from_secs(10)));
+        let (mut out, file) = lines(Some(Duration::from_secs(10)));
         put_group(&mut cache, 1, b"b");
-        out.drain(&cache, Some(loc(0, 0)));
+        out.drain(&cache, &KeyValuePairs::new(), Some(loc(0, 0)));
         assert_eq!(written(&file), "");
         put_group(&mut cache, 0, b"a");
-        out.drain(&cache, Some(loc(0, 0)));
+        out.drain(&cache, &KeyValuePairs::new(), Some(loc(0, 0)));
         assert_eq!(written(&file), "a\nb\n");
     }
 
@@ -334,12 +406,12 @@ mod tests {
     #[test]
     fn a_waiting_object_is_written_once_due() {
         let mut cache = ObjectCache::new(8, 64, 64);
-        let (mut out, file) = output(Some(Duration::from_millis(20)));
+        let (mut out, file) = lines(Some(Duration::from_millis(20)));
         put_group(&mut cache, 0, b"a");
         put_group(&mut cache, 2, b"c");
-        out.drain(&cache, Some(loc(0, 0)));
+        out.drain(&cache, &KeyValuePairs::new(), Some(loc(0, 0)));
         std::thread::sleep(Duration::from_millis(30));
-        out.drain(&cache, Some(loc(0, 0)));
+        out.drain(&cache, &KeyValuePairs::new(), Some(loc(0, 0)));
         assert_eq!(written(&file), "a\nc\n");
     }
 
@@ -347,34 +419,61 @@ mod tests {
     #[test]
     fn a_status_is_not_written() {
         let mut cache = ObjectCache::new(8, 64, 64);
-        let (mut out, file) = output(None);
+        let (mut out, file) = lines(None);
         put_group(&mut cache, 0, b"a");
         put_group(&mut cache, 1, b"");
         cache.find_mut(loc(1, 0)).unwrap().set_status(ObjectStatus::EndOfGroup);
-        out.drain(&cache, None);
+        out.drain(&cache, &KeyValuePairs::new(), None);
         assert_eq!(written(&file), "a\n");
     }
 
     #[test]
-    fn fmp4_preserves_timestamps_unless_pacing_is_enabled() {
-        for (pace, expected) in [(false, 43_333), (true, 44_999)] {
-            let file = tempfile::NamedTempFile::new().unwrap();
-            let mut out = FileOutputState::new(file.reopen().unwrap(), OutputKind::fmp4(), None)
-                .with_fmp4_pacing(pace);
-            let mut track = crate::local_track::LocalTrack::new(
-                crate::args::CacheArgs { depth: 8, max_obj: 1024, avg_obj: 64, reserve: 0 }, None,
-            );
-            track.codec_config = Some(b"avc1".to_vec());
-            track.push_sample(b"first", true, 10_000, 0, false);
-            out.drain(&track.cache, None);
-            track.push_sample(b"second", false, 43_333, 0, false);
-            out.drain(&track.cache, None);
+    fn fmp4_timestamps_are_the_sources_by_default() {
+        let (mut out, file) = output(OutputKind::fmp4(OutputTimestamps::Source), None);
+        let mut track = video_track();
+        track.push_sample(b"first", true, 10_000, 0, false);
+        out.drain(&track.cache, &KeyValuePairs::new(), None);
+        track.push_sample(b"second", false, 43_333, 0, false);
+        out.drain(&track.cache, &KeyValuePairs::new(), None);
+        assert_eq!(decode_times(&file), [10_000, 43_333]);
+    }
 
-            let mut demux = crate::fmp4_demux::FMp4Demuxer::new();
-            demux.push(&std::fs::read(file.path()).unwrap());
-            assert_eq!(demux.next_sample().unwrap().decode_time, 10_000);
-            assert_eq!(demux.next_sample().unwrap().decode_time, expected);
+    #[test]
+    fn fmp4_immediate_timestamps_are_the_time_since_the_first_written() {
+        let (mut out, file) = output(OutputKind::fmp4(OutputTimestamps::Immediate), None);
+        let mut track = video_track();
+        track.push_sample(b"first", true, 10_000, 0, false);
+        out.drain(&track.cache, &KeyValuePairs::new(), None);
+        std::thread::sleep(Duration::from_millis(20));
+        track.push_sample(b"second", false, 5_000_000, 0, false);
+        out.drain(&track.cache, &KeyValuePairs::new(), None);
+        let decode_times = decode_times(&file);
+        assert_eq!(decode_times[0], 0);
+        assert!((20_000..1_000_000).contains(&decode_times[1]), "{decode_times:?}");
+    }
+
+    #[test]
+    fn fmp4_immediate_timestamps_increase_through_a_backlog() {
+        let (mut out, file) = output(OutputKind::fmp4(OutputTimestamps::Immediate), None);
+        let mut track = video_track();
+        for index in 0..5 {
+            track.push_sample(b"frame", index == 0, index * 33_333, 0, false);
         }
+        out.drain(&track.cache, &KeyValuePairs::new(), None);
+        let decode_times = decode_times(&file);
+        assert_eq!(decode_times.len(), 5);
+        assert!(decode_times.windows(2).all(|pair| pair[0] < pair[1]), "{decode_times:?}");
+    }
+
+    #[test]
+    fn fmp4_without_timestamp_continues_after_the_previous_sample() {
+        let mut cache = ObjectCache::new(8, 64, 64);
+        for (object, timestamp) in [(0, Some(1_000)), (1, Some(2_000)), (2, None)] {
+            put_video(&mut cache, loc(0, object), timestamp);
+        }
+        let (mut out, file) = output(OutputKind::fmp4(OutputTimestamps::Source), None);
+        out.drain(&cache, &KeyValuePairs::new(), None);
+        assert_eq!(decode_times(&file), [1_000, 2_000, 3_000]);
     }
 
     #[test]
@@ -387,53 +486,39 @@ mod tests {
         }
         std::io::Seek::rewind(&mut input).unwrap();
         let mut input = crate::local_track::FileInputState::new(input, "test--video".parse().unwrap(), b'\n');
-        let mut track = crate::local_track::LocalTrack::new(
-            crate::args::CacheArgs { depth: 8, max_obj: 1024, avg_obj: 64, reserve: 0 }, None,
-        );
+        let mut track = LocalTrack::new(crate::args::CacheArgs { depth: 8, max_obj: 1024, avg_obj: 64, reserve: 0 });
         assert!(input.drain_into(&mut track, false));
 
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let mut out = FileOutputState::new(file.reopen().unwrap(), OutputKind::fmp4(), None);
-        out.drain(&track.cache, None);
-        let mut demux = crate::fmp4_demux::FMp4Demuxer::new();
-        demux.push(&std::fs::read(file.path()).unwrap());
-        for (dts, duration) in [(0, 16_666), (8_000_000, 25_000), (8_025_000, 16_666)] {
-            let sample = demux.next_sample().unwrap();
-            assert_eq!((sample.decode_time, sample.duration), (dts, duration));
-        }
-        assert!(demux.next_sample().is_none());
+        let (mut out, file) = output(OutputKind::fmp4(OutputTimestamps::Source), None);
+        out.drain(&track.cache, &KeyValuePairs::new(), None);
+        let samples: Vec<(u64, u32)> = samples(&file).iter().map(|sample| (sample.decode_time, sample.duration)).collect();
+        assert_eq!(samples, [(0, 16_666), (8_000_000, 25_000), (8_025_000, 16_666)]);
     }
 
     #[test]
     fn fmp4_reuses_the_last_duration_across_a_legacy_object_gap() {
-        use moq_loc::{LocProperty, VideoConfig};
-
         let mut cache = ObjectCache::new(8, 64, 64);
         for (location, dts) in [(loc(0, 0), 0), (loc(0, 1), 16_666), (loc(8, 0), 8_000_000)] {
-            let now = moq_wire::Timestamp::now();
-            let mut props = LocProperties::new();
-            props.push(LocProperty::Timestamp(Timestamp(dts)));
-            if location.object == 0 {
-                props.push(LocProperty::VideoConfig(VideoConfig(b"avc1".to_vec())));
-            }
-            let mut new = NewObject::new(location, 1, now);
-            new.properties = props.to_kvps();
-            cache.begin(new).unwrap();
-            let mut object = cache.find_mut(location).unwrap();
-            object.unfilled().copy_from_slice(b"x");
-            object.advance_write_pos(1);
-            object.note_completed(now);
+            put_video(&mut cache, location, Some(dts));
         }
-
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let mut out = FileOutputState::new(file.reopen().unwrap(), OutputKind::fmp4(), None);
-        out.drain(&cache, None);
-        let mut demux = crate::fmp4_demux::FMp4Demuxer::new();
-        demux.push(&std::fs::read(file.path()).unwrap());
-        assert_eq!(demux.next_sample().unwrap().duration, 0);
-        assert_eq!(demux.next_sample().unwrap().duration, 16_666);
-        let recovery = demux.next_sample().unwrap();
-        assert_eq!((recovery.decode_time, recovery.duration), (8_000_000, 16_666));
+        let (mut out, file) = output(OutputKind::fmp4(OutputTimestamps::Source), None);
+        out.drain(&cache, &KeyValuePairs::new(), None);
+        let samples: Vec<(u64, u32)> = samples(&file).iter().map(|sample| (sample.decode_time, sample.duration)).collect();
+        assert_eq!(samples, [(0, 0), (16_666, 16_666), (8_000_000, 16_666)]);
     }
 
+    /// A legacy cadence is learned across a group ended by an End of Group status.
+    #[test]
+    fn fmp4_learns_the_cadence_across_an_end_of_group_status() {
+        let mut cache = ObjectCache::new(8, 64, 64);
+        put_video(&mut cache, loc(0, 0), Some(0));
+        put_object(&mut cache, NewObject::new(loc(0, 1), 0, moq_wire::Timestamp::now()), b"");
+        cache.find_mut(loc(0, 1)).unwrap().set_status(ObjectStatus::EndOfGroup);
+        put_video(&mut cache, loc(1, 0), Some(20_000));
+        put_video(&mut cache, loc(1, 1), Some(40_000));
+        let (mut out, file) = output(OutputKind::fmp4(OutputTimestamps::Source), None);
+        out.drain(&cache, &KeyValuePairs::new(), None);
+        let durations: Vec<u32> = samples(&file).iter().map(|sample| sample.duration).collect();
+        assert_eq!(durations, [0, 20_000, 20_000]);
+    }
 }

@@ -18,11 +18,11 @@ When to play the objects of a MoQ track, for two kinds of players.
 ```rust
 use std::time::{Duration, Instant};
 use moq_playback::{Arrival, JitterBuffer};
-# let properties = moq_wire::KeyValuePairs::default();
+# let (properties, track_properties) = (moq_wire::KeyValuePairs::default(), moq_wire::KeyValuePairs::default());
 
 let jitter = JitterBuffer::new(Duration::from_millis(40), Duration::from_millis(400));
-// once, when an object arrived
-let arrival = jitter.arrived(&properties, Instant::now());
+// once, when an object arrived: its Timestamp in the units of its Timescale, else of its track's
+let arrival = jitter.arrived(&properties, &track_properties, Instant::now());
 // as long as it waits: how much longer
 if let Arrival::Sent(sent) = arrival {
     let wait = jitter.wait(sent, Instant::now());

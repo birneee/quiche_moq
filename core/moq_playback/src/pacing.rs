@@ -1,5 +1,5 @@
 //! Pacing by buffer level, for a player that presents media on a clock of its own and has no timestamps to go
-//! by (fMP4 output in `moq_cli`, `AudioContext` scheduling in `moq_web`): it multiplies the duration its clock
+//! by (`AudioContext` scheduling in `moq_web`): it multiplies the duration its clock
 //! advances by a factor of a few percent. A large backlog plays a little faster, draining it before it turns into
 //! latency; a starved buffer plays a little slower, so playback doesn't outrun what arrives.
 
@@ -21,18 +21,6 @@ pub struct PacingThresholds<'a> {
 }
 
 impl PacingThresholds<'_> {
-    /// `moq_cli`'s original fd-write-backlog pacing. Buffer unit: number of
-    /// complete objects already cached ahead of the one currently being
-    /// written to the sink.
-    pub const FRAGMENT_BACKLOG: PacingThresholds<'static> = PacingThresholds {
-        bands: &[
-            Band { above: 10.0, factor: 0.90 },
-            Band { above: 4.0, factor: 0.95 },
-            Band { above: 0.0, factor: 1.0 },
-            Band { above: f32::NEG_INFINITY, factor: 1.05 },
-        ],
-    };
-
     /// The factor for `level`, 1 if it exceeds no band's `above`.
     pub fn factor_for(&self, level: f32) -> f32 {
         self.bands
@@ -53,9 +41,18 @@ impl PacingThresholds<'_> {
 mod tests {
     use super::*;
 
+    const CURVE: PacingThresholds<'static> = PacingThresholds {
+        bands: &[
+            Band { above: 10.0, factor: 0.90 },
+            Band { above: 4.0, factor: 0.95 },
+            Band { above: 0.0, factor: 1.0 },
+            Band { above: f32::NEG_INFINITY, factor: 1.05 },
+        ],
+    };
+
     #[test]
-    fn matches_original_fragment_backlog_bands() {
-        let t = PacingThresholds::FRAGMENT_BACKLOG;
+    fn the_highest_band_below_the_level_applies() {
+        let t = CURVE;
         assert_eq!(t.factor_for(11.0), 0.90);
         assert_eq!(t.factor_for(5.0), 0.95);
         assert_eq!(t.factor_for(0.0), 1.05); // starved: 0 is not > 0.0
@@ -66,13 +63,13 @@ mod tests {
 
     #[test]
     fn negative_level_falls_to_floor_band() {
-        let t = PacingThresholds::FRAGMENT_BACKLOG;
+        let t = CURVE;
         assert_eq!(t.factor_for(-5.0), 1.05);
     }
 
     #[test]
     fn scale_applies_multiplier() {
-        let t = PacingThresholds::FRAGMENT_BACKLOG;
+        let t = CURVE;
         assert_eq!(t.scale(1000.0, 11.0), 900.0);
     }
 

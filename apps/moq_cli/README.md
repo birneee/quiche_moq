@@ -80,5 +80,6 @@ $ cargo run -p moq-cli --example video_client | ffplay -
 fMP4 output preserves source decode timestamps by default. For fMP4 input, the
 publisher also sends each sample's duration (object property `0x3800`, in LoC
 timestamp units), so a gap in delivery does not lengthen the recovery sample.
-`--pace-fmp4-output` rewrites them based on the cached-object backlog; it
-does not delay writes.
+`--out NS--TRACK#format=fmp4&timestamps=immediate` writes the time each sample
+is written instead, so a player plays it immediately and latency doesn't build
+up after a stall. Neither delays a write.

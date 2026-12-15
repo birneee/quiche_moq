@@ -1,7 +1,7 @@
 pub mod cc_algorithm;
 pub mod qlog_level;
 
-use crate::file_output::OutputKind;
+use crate::file_output::{OutputKind, OutputTimestamps};
 use crate::fragment::{FragmentParams, reject_value, require_u64, require_value};
 use cc_algorithm::CcAlgorithm;
 use qlog_level::QlogLevelArg;
@@ -98,7 +98,8 @@ pub struct Args {
     /// whether it's also `--pub`lished. Default (no `#file=`): read stdin.
     ///
     /// Format: <namespace--track>[#file=FILE&delimiter=BYTE]
-    /// File format (fMP4 or line-delimited) is auto-detected.
+    /// File format (fMP4 or line-delimited) is auto-detected. fMP4 is sent as
+    /// LOC, its decode times as Timestamps; lines are sent as they are.
     ///
     /// Examples: --in tos--video#file=/tmp/video.mp4
     ///           --in tos--video
@@ -154,21 +155,20 @@ pub struct Args {
     /// Drain a concrete track's local object cache to a file, independent of
     /// whether it's also `--sub`scribed. Default (no `#file=`): write stdout.
     ///
-    /// Format: <namespace--track>[#file=FILE&format=F&delimiter=BYTE&max_jitter=MS]
-    /// format: auto (default, detected from file extension), raw, fmp4, lines.
+    /// Format: <namespace--track>[#file=FILE&format=F&delimiter=BYTE&max_jitter=MS&timestamps=T]
+    /// format: auto (default: fmp4 if the first object has a LOC codec config, else lines), raw, fmp4, lines.
     /// max_jitter: wait up to MS for an object that may still arrive before the next one, by LOC
     /// timestamps or else arrival, not for what is known not to exist. Without, an object arriving
     /// after a later one was written is dropped.
+    /// timestamps (format=fmp4 only), the decode timestamps written, neither delays a write:
+    ///   source (default): the source material's
+    ///   immediate: when each sample is written, so a player plays it immediately
     ///
     /// Examples: --out tos--video#file=/tmp/out.mp4
     ///           --out tos--video#max_jitter=200
-    #[arg(long = "out", value_name = "NS--TRACK[#file=FILE&format=F&delimiter=BYTE&max_jitter=MS]")]
+    ///           --out tos--video#format=fmp4&timestamps=immediate
+    #[arg(long = "out", value_name = "NS--TRACK[#file=FILE&format=F&delimiter=BYTE&max_jitter=MS&timestamps=T]")]
     pub out: Vec<OutArg>,
-
-    /// Rewrite fMP4 output timestamps based on the cached-object backlog.
-    /// By default, retain source timestamps. This does not pace writes.
-    #[arg(long)]
-    pub pace_fmp4_output: bool,
 
     #[command(flatten)]
     pub cache: CacheArgs,
@@ -244,11 +244,12 @@ pub struct Args {
     #[arg(long = "supported-versions", value_delimiter = ',')]
     pub supported_versions: Option<Vec<MoqVersionArg>>,
 
-    /// Embed the Unix-microsecond publish time on each object published from
-    /// file input: as LOC Timestamp for plain text, as object property 0xA000
-    /// for fMP4 (whose LOC Timestamp is the decode time).
-    #[arg(long = "timestamp", default_value_t = false)]
-    pub timestamp: bool,
+    /// For debugging only: embed the Unix-microsecond publish time on each
+    /// object published from file input, as the non-standard object property
+    /// 0xA000, seen in the qlog, no receiver relies on it. Not the LOC
+    /// Timestamp of fMP4, which is its decode time. Needs a draft from 8 on.
+    #[arg(long = "debug-timestamp", default_value_t = false)]
+    pub debug_timestamp: bool,
 
     /// Override the initial QUIC congestion window, in packets, for BOTH
     /// accepted (--listen) and outbound (--connect) connections.
@@ -465,7 +466,17 @@ impl Args {
         {
             return Err("--supported-versions: drafts 15 and later can only be given alone".into());
         }
+        // TODO a draft before 8 negotiated without being pinned fails each object with Error::Unsupported instead
+        if self.debug_timestamp && self.newest_version().is_some_and(|version| version.draft() < 8) {
+            return Err("--debug-timestamp needs object properties, which drafts before 8 lack".into());
+        }
         Ok(())
+    }
+
+    /// The newest draft `--setup-version` or `--supported-versions` allow, `None` for the default set.
+    fn newest_version(&self) -> Option<moq_wire::Version> {
+        let pinned = self.setup_version.iter().chain(self.supported_versions.iter().flatten());
+        pinned.map(|version| version.0).max_by_key(|version| version.draft())
     }
 
     /// `--listen-*` transport settings, falling back to the global ones
@@ -970,6 +981,7 @@ impl FromStr for OutArg {
         let mut format = "auto";
         let mut delimiter = b'\n';
         let mut max_jitter = None;
+        let mut timestamps = None;
         for (key, value) in params.iter() {
             match key {
                 "file" => file = Some(PathBuf::from(require_value(key, value)?)),
@@ -979,13 +991,17 @@ impl FromStr for OutArg {
                 }
                 "format" => format = require_value(key, value)?,
                 "delimiter" => delimiter = parse_delimiter(require_value(key, value)?)?,
-                _ => return Err(format!("unknown parameter `{key}` (expected: file, format, delimiter, max_jitter)")),
+                "timestamps" => timestamps = Some(require_value(key, value)?.parse::<OutputTimestamps>()?),
+                _ => return Err(format!("unknown parameter `{key}` (expected: file, format, delimiter, max_jitter, timestamps)")),
             }
+        }
+        if timestamps.is_some() && format != "fmp4" {
+            return Err(format!("timestamps needs format=fmp4, not {format:?}"));
         }
         let output_kind = match format {
             "auto"  => OutputKind::auto(delimiter),
             "raw"   => OutputKind::raw(),
-            "fmp4"  => OutputKind::fmp4(),
+            "fmp4"  => OutputKind::fmp4(timestamps.unwrap_or(OutputTimestamps::Source)),
             "lines" => OutputKind::lines(delimiter),
             _ => return Err(format!("unknown format {format:?}: expected auto, raw, fmp4, lines")),
         };
@@ -1199,6 +1215,18 @@ mod tests {
     }
 
     #[test]
+    fn out_arg_timestamps_only_for_fmp4() {
+        let arg: OutArg = "tos--video#format=fmp4".parse().unwrap();
+        assert!(matches!(arg.output_kind, OutputKind::FMp4 { timestamps: OutputTimestamps::Source, .. }));
+        let arg: OutArg = "tos--video#format=fmp4&timestamps=immediate".parse().unwrap();
+        assert!(matches!(arg.output_kind, OutputKind::FMp4 { timestamps: OutputTimestamps::Immediate { .. }, .. }));
+        assert!("tos--video#format=fmp4&timestamps=paced".parse::<OutArg>().is_err());
+        assert!("tos--video#timestamps=immediate".parse::<OutArg>().is_err());
+        assert!("tos--video#format=fmp4&timestamps=smoothed".parse::<OutArg>().is_err());
+        assert!("tos--video#format=lines&timestamps=source".parse::<OutArg>().is_err());
+    }
+
+    #[test]
     fn delimiter_parses_escapes() {
         assert_eq!(parse_delimiter("\\n").unwrap(), b'\n');
         assert_eq!(parse_delimiter("\\t").unwrap(), b'\t');
@@ -1273,6 +1301,15 @@ mod tests {
         assert!(args.validate().is_err());
         let args = Args::try_parse_from(["moq", "--supported-versions", "16"]).unwrap();
         args.validate().unwrap();
+    }
+
+    #[test]
+    fn debug_timestamp_refused_for_drafts_without_object_properties() {
+        let args = |flags: &[&str]| Args::try_parse_from(["moq", "--debug-timestamp"].iter().chain(flags)).unwrap();
+        assert!(args(&["--setup-version", "07"]).validate().is_err());
+        assert!(args(&["--supported-versions", "07"]).validate().is_err());
+        assert!(args(&["--supported-versions", "07,08"]).validate().is_ok());
+        assert!(args(&[]).validate().is_ok());
     }
 
     #[test]

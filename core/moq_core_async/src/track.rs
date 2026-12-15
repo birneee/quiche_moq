@@ -430,20 +430,23 @@ impl TrackObjects {
             let next = {
                 let state = self.track.state();
                 let fetched = (state.fetching == 0).then_some(());
-                let next = fetched.and_then(|()| self.cursor.peek_complete(&state.cache)).map(|object| (object.location(), object.properties().clone(), arrived(&object)));
+                let next = fetched.and_then(|()| self.cursor.peek_complete(&state.cache)).map(|object| {
+                    let location = object.location();
+                    // noted once; an earlier object that arrived since plays first
+                    let arrival = match self.head {
+                        Some((head, arrival)) if head == location => arrival,
+                        _ => self.head.insert((location, jitter.arrived(object.properties(), &state.properties, arrived(&object)))).1,
+                    };
+                    (location, arrival)
+                });
                 if next.is_none() && state.ended.is_some() {
                     return None;
                 }
                 next
             };
-            let Some((location, properties, arrived)) = next else {
+            let Some((location, arrival)) = next else {
                 self.track.changed(version).await;
                 continue;
-            };
-            // noted once; an earlier object that arrived since plays first
-            let arrival = match self.head {
-                Some((head, arrival)) if head == location => arrival,
-                _ => self.head.insert((location, jitter.arrived(&properties, arrived))).1,
             };
             let wait = match arrival {
                 Arrival::Untimed | Arrival::Late => Duration::ZERO,

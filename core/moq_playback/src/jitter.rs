@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use moq_loc::LocProperties;
+use moq_loc::{LocProperties, Timescale};
 use moq_wire::KeyValuePairs;
 use web_time::Instant;
 
@@ -28,7 +28,7 @@ pub struct JitterBuffer(Arc<Mutex<Clock>>);
 /// What [`JitterBuffer::arrived`] makes of an object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arrival {
-    /// Without timestamp: it plays at once.
+    /// Without timestamp, or with a Timescale of 0 that gives it no unit: it plays at once.
     Untimed,
     /// Older than `max_delay`: it is skipped.
     Late,
@@ -127,9 +127,10 @@ impl JitterBuffer {
         self.clock().factor
     }
 
-    /// Notes the object of `properties` that arrived at `arrived`, by its LOC timestamp. Call it once per object.
-    pub fn arrived(&self, properties: &KeyValuePairs, arrived: Instant) -> Arrival {
-        let Some(sent) = sent(properties) else { return Arrival::Untimed };
+    /// Notes the object of `properties` that arrived at `arrived`, by its LOC timestamp, of a track of
+    /// `track_properties`. Call it once per object.
+    pub fn arrived(&self, properties: &KeyValuePairs, track_properties: &KeyValuePairs, arrived: Instant) -> Arrival {
+        let Some(sent) = sent(properties, track_properties) else { return Arrival::Untimed };
         let mut clock = self.clock();
         let transit = clock.micros(arrived) - micros(sent);
         clock.fastest.note(transit, arrived);
@@ -168,13 +169,12 @@ impl Clock {
     }
 }
 
-/// When an object was sent, by its LOC timestamp: on a clock of the sender.
-fn sent(properties: &KeyValuePairs) -> Option<Duration> {
+/// When an object was sent, by its LOC timestamp in the units of `Timescale::of`: on a clock of the sender.
+fn sent(properties: &KeyValuePairs, track_properties: &KeyValuePairs) -> Option<Duration> {
     let properties = LocProperties::from_kvps(properties);
     let timestamp = properties.timestamp()?.0;
-    // microseconds without a timescale
-    let timescale = properties.timescale().map_or(1_000_000, |timescale| timescale.0.max(1));
-    Some(Duration::from_secs(timestamp / timescale) + Duration::from_nanos((timestamp % timescale) * 1_000_000_000 / timescale))
+    let units = Timescale::of(&properties, track_properties)?;
+    Some(Duration::from_micros(units.convert(timestamp, Timescale::WALL_CLOCK)))
 }
 
 #[cfg(test)]
@@ -196,7 +196,7 @@ mod tests {
         let mut properties = LocProperties::new();
         properties.push(LocProperty::Timestamp(Timestamp(sent_us)));
         let now = jitter.clock().started + Duration::from_micros(arrived_us);
-        match jitter.arrived(&properties.to_kvps(), now) {
+        match jitter.arrived(&properties.to_kvps(), &KeyValuePairs::default(), now) {
             Arrival::Sent(sent) => Some(jitter.wait(sent, now)),
             _ => None,
         }
@@ -276,6 +276,6 @@ mod tests {
 
     #[test]
     fn an_object_without_timestamp_plays_at_once() {
-        assert_eq!(buffer().arrived(&KeyValuePairs::default(), Instant::now()), Arrival::Untimed);
+        assert_eq!(buffer().arrived(&KeyValuePairs::default(), &KeyValuePairs::default(), Instant::now()), Arrival::Untimed);
     }
 }

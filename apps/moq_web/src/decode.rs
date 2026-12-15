@@ -42,21 +42,24 @@ impl Decoders {
     }
 }
 
+// TODO: no silent failures: an object without a Timestamp decodes at 0, a failed `Encoded*Chunk::new` drops it
+//  unlogged, the decode loop ends without telling JS why; `on_object` still calls Object Properties `headers`
 pub(crate) fn decode_object(
     payload: &[u8],
     properties: &KeyValuePairs,
     is_video: bool,
-    timescale: &mut u64,
+    track_properties: &KeyValuePairs,
     decoders: &Decoders,
 ) {
     let loc = LocProperties::from_kvps(properties);
-    if let Some(Timescale(ts)) = loc.timescale() {
-        *timescale = ts;
-    }
-    let ts = *timescale;
+    // in the units of the object, else of its track, else µs (draft-ietf-moq-loc-04 §2.3.1)
+    let Some(units) = Timescale::of(&loc, track_properties) else {
+        log::warn!("Timescale 0 gives the Timestamp no unit, object not decoded");
+        return;
+    };
     let timestamp_us = loc
         .timestamp()
-        .map(|Timestamp(t)| (t as f64 * 1_000_000.0 / ts as f64) as i64)
+        .map(|Timestamp(t)| i64::try_from(units.convert(t, Timescale::WALL_CLOCK)).unwrap_or(i64::MAX))
         .unwrap_or(0);
 
     drop_closed(&decoders.v_dec, VideoDecoder::state);

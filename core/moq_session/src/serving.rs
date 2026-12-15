@@ -485,6 +485,8 @@ impl Serving {
                 Start::Done
             }
             // not to be retried forever
+            // TODO `Error::Unsupported`, e.g. object properties on a draft-7 session: end the subscription with a
+            // clear reason instead of leaving out every such object, the track contradicts the session's draft
             Err(e) => {
                 error!("track {alias} header of {location:?} not sent: {e:?}");
                 Start::Done

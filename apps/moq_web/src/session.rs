@@ -187,9 +187,9 @@ impl MoqTrack {
     fn spawn_decode_loop(&self, is_video: bool) -> Result<(), JsError> {
         let mut objects = self.objects.borrow_mut().take().ok_or_else(|| JsError::new("track is already rendered"))?;
         let (decoders, on_object) = (self.decoders.clone(), self.on_object.clone());
+        // fixed since SUBSCRIBE_OK, which `subscribe` awaited
+        let track_properties = objects.track().properties();
         spawn_local(async move {
-            // timescale defaults to microseconds until a LoC config header says otherwise.
-            let mut timescale: u64 = 1_000_000;
             loop {
                 let obj = objects.next_object().await;
                 match obj {
@@ -200,7 +200,7 @@ impl MoqTrack {
                             && let Err(e) = callback.call1(&JsValue::NULL, &object_info(&obj)) {
                                 log::error!("on_object callback threw: {e:?}");
                             }
-                        decode_object(&obj.payload, &obj.properties, is_video, &mut timescale, &decoders)
+                        decode_object(&obj.payload, &obj.properties, is_video, &track_properties, &decoders)
                     }
                     None => return,
                 }

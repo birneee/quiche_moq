@@ -22,7 +22,7 @@ fn fmp4_roundtrip_valid_output() {
     let sub_args = Args {
         connect: vec![format!("https://127.0.0.1:{port}").parse().unwrap()],
         subscribe: vec![sub_arg(&track)],
-        out: vec![OutArg { track: track.clone(), file: Some(out_path.clone()), output_kind: crate::file_output::OutputKind::fmp4(), max_jitter: None }],
+        out: vec![OutArg { output_kind: crate::file_output::OutputKind::fmp4(crate::file_output::OutputTimestamps::Source), ..out_arg(&track, out_path.clone()) }],
         ..Default::default()
     };
 
@@ -62,9 +62,14 @@ fn fmp4_roundtrip_valid_output() {
     // LOC carries microseconds
     assert_eq!(info.timescale, 1_000_000);
     assert!(info.codec_config.is_some_and(|c| c.starts_with(b"avc1")));
-    // 3000 ticks at 90 kHz, give or take the playback pacing
-    let steps: Vec<u64> = received.windows(2).map(|w| w[1].decode_time - w[0].decode_time).collect();
-    assert!(steps.iter().all(|&step| step.abs_diff(33_333) <= 33_333 / 10), "{steps:?}");
+    // the source's times of 3000 ticks at 90 kHz in µs, each duration too, so even the first one's: sent along as
+    // the sample duration property
+    let micros = |ticks: u64| ticks * 1_000_000 / 90_000;
+    let times: Vec<(u64, u32)> = received.iter().map(|s| (s.decode_time, s.duration)).collect();
+    let expected: Vec<(u64, u32)> = (0..samples.len() as u64)
+        .map(|i| (micros(i * 3000), (micros((i + 1) * 3000) - micros(i * 3000)) as u32))
+        .collect();
+    assert_eq!(times, expected);
     let received: Vec<(Vec<u8>, bool)> = received.into_iter().map(|s| (s.data, s.is_sync)).collect();
     assert_eq!(received, samples);
 }
@@ -693,7 +698,7 @@ fn late_subscriber_next_group_start_gets_codec_config() {
     let sub_args = Args {
         connect: vec![format!("https://127.0.0.1:{port}").parse().unwrap()],
         subscribe: vec![SubArg { options: quiche_moq::SubscribeOptions { filter: LocationFilter::NextGroupStart, ..SubArg::default_options() }, ..sub_arg(&track) }],
-        out: vec![OutArg { track: track.clone(), file: Some(out_path.clone()), output_kind: crate::file_output::OutputKind::fmp4(), max_jitter: None }],
+        out: vec![OutArg { output_kind: crate::file_output::OutputKind::fmp4(crate::file_output::OutputTimestamps::Source), ..out_arg(&track, out_path.clone()) }],
         ..Default::default()
     };
     let write_frames = |range: std::ops::Range<usize>| {

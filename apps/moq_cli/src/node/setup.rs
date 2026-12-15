@@ -89,8 +89,7 @@ pub(super) fn setup_from_args(args: &Args) -> ArgSetup {
         let file = open_output(path);
         let fd = file.as_raw_fd();
         if is_pollable(&file, Interest::WRITABLE) { file_output_fds.push(fd); }
-        track.file_outputs.push(FileOutputState::new(file, oa.output_kind.clone(), oa.max_jitter)
-            .with_fmp4_pacing(args.pace_fmp4_output));
+        track.file_outputs.push(FileOutputState::new(file, oa.output_kind.clone(), oa.max_jitter));
     }
     ArgSetup {
         local_tracks, local_namespaces, active_pub_tracks, file_inputs, file_input_fds, file_output_fds,
@@ -162,7 +161,7 @@ pub(super) fn build_runner(args: &Args) -> Runner {
             unpub_namespaces: args.unpub.clone(),
             sigusr1_source: None,
             sigusr2_source: None,
-            embed_timestamps: args.timestamp,
+            debug_timestamp: args.debug_timestamp,
             qlog_dir: args.qlog_dir.clone(),
             qlog_level: args.qlog_level,
             reconnect: args.reconnect.then(|| (args.clone(), local_addr)),
@@ -484,9 +483,9 @@ pub(super) fn on_file_event(endpoint: &mut Endpoint<ConnAppData, AppData>, fd: &
         return;
     };
     let track_nt = ad.file_inputs[idx].track.clone();
-    let embed_timestamps = ad.embed_timestamps;
+    let debug_timestamp = ad.debug_timestamp;
     let (file_inputs, local_tracks) = (&mut ad.file_inputs, &mut ad.local_tracks);
     if let Some(local) = local_tracks.get_mut(&track_nt) {
-        file_inputs[idx].drain_into(local, embed_timestamps);
+        file_inputs[idx].drain_into(local, debug_timestamp);
     }
 }

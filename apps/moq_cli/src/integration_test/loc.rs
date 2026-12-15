@@ -2,15 +2,11 @@
 
 use super::*;
 
-/// `--timestamp` must embed a Timestamp property (type 6, per
-/// draft-ietf-moq-loc-02 §2.3.1.1) on every published line object, and a
-/// real subscriber must be able to read it back out. We verify this through
-/// the existing qlog instrumentation rather than a new output format:
-/// `InStream::read_next_object_header` (quiche_moq/src/in_stream.rs) already
-/// logs each received object's properties to qlog when the `qlog`
-/// feature is enabled (it is, for moq-cli) and `Args.qlog_dir` is set.
+/// With `--debug-timestamp` every published line object carries its wall-clock publish time as
+/// `DEBUG_TIMESTAMP_ID` and nothing of LOC, and a real subscriber reads it back out. Verified through the qlog:
+/// `moqt:subgroup_object_parsed` lists each received object's properties when `Args.qlog_dir` is set.
 #[test]
-fn every_object_has_timestamp() {
+fn every_object_has_debug_timestamp() {
     let port = free_udp_port();
     let (pub_r, pub_w) = make_pipe();
     let out_file = tempfile::NamedTempFile::new().unwrap();
@@ -22,7 +18,7 @@ fn every_object_has_timestamp() {
         listen: Some(port.into()),
         publish: vec![pub_passive_arg(&track), announce_ns(&track)],
         r#in: vec![in_arg(pub_r, &track, b'\n')],
-        timestamp: true,
+        debug_timestamp: true,
         ..Default::default()
     };
     let sub_args = Args {
@@ -54,40 +50,20 @@ fn every_object_has_timestamp() {
     // Sanity: the line objects were actually delivered before inspecting qlog.
     assert_eq!(output, TEST_LINES);
 
-    // Scan every qlog file written during the run for a Timestamp KVP on a
-    // received object, via the `moqt:subgroup_object_parsed` qlog event
-    // emitted by `quiche_moq::InStream` (quiche_moq/src/in_stream.rs).
-    let mut found_timestamps = 0;
-    for value in qlog_events(qlog_dir.path()) {
-        // Only count the *receiver's* view (logged by `InStream::read_next_object_header`)
-        // — the publisher's own `subgroup_object_created` event also carries the same
-        // properties, but what matters is that the application reading the
-        // track back out actually sees them.
-        if value.get("name").and_then(|n| n.as_str()) != Some("moqt:subgroup_object_parsed") {
-            continue;
-        }
-        let Some(headers) = value
-            .get("data")
-            .and_then(|d| d.get("extension_headers"))
-            .and_then(|h| h.as_array())
-        else {
-            continue;
-        };
-        for h in headers {
-            if h.get("header_type").and_then(|t| t.as_u64()) == Some(moq_loc::TIMESTAMP_ID.get()) {
-                let ts = h
-                    .get("header_value")
-                    .and_then(|v| v.as_u64())
-                    .expect("Timestamp KVP missing header_value");
-                assert!(
-                    ts >= before_us && ts <= after_us,
-                    "timestamp {ts} not within expected range [{before_us}, {after_us}]"
-                );
-                found_timestamps += 1;
-            }
-        }
+    // the receiver's view: what the application reading the track back out sees
+    let received: Vec<Vec<serde_json::Value>> = qlog_events(qlog_dir.path()).into_iter()
+        .filter(|event| event["name"] == "moqt:subgroup_object_parsed")
+        .filter_map(|event| event["data"]["extension_headers"].as_array().cloned())
+        .collect();
+    assert_eq!(received.len(), 3, "the 3 published line objects");
+    let value = |headers: &[serde_json::Value], key: u64| headers.iter()
+        .find(|header| header["header_type"] == key)
+        .and_then(|header| header["header_value"].as_u64());
+    for headers in &received {
+        assert_eq!(headers.len(), 1, "only the debug timestamp: {headers:?}");
+        let debug = value(headers, crate::local_track::DEBUG_TIMESTAMP_ID.get()).expect("a debug timestamp");
+        assert!((before_us..=after_us).contains(&debug), "debug timestamp {debug} not within [{before_us}, {after_us}]");
     }
-    assert_eq!(found_timestamps, 3, "expected a Timestamp KVP on each of the 3 published line objects");
 }
 
 /// Regression test: `push_sample`'s multi-object groups used to leak one

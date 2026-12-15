@@ -35,13 +35,17 @@ fn unix_now_us() -> u64 {
         .duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as u64
 }
 
-/// Object property: Unix-microsecond publish time of an fMP4 sample
-/// (`--timestamp`). Even → varint.
-/// - LOC `Timestamp` stays the decode time, media time can't be mapped to wall clock
-/// - private ID, ignored by unaware receivers
-pub(crate) const PUBLISH_TIME_HEADER_ID: VarintKey = VarintKey::new(0xA000);
+/// Non-standard object property, for debugging only: the Unix-microsecond publish time of an object from file
+/// input (`--debug-timestamp`). Even → varint.
+/// - not part of MoQT or LoC: no receiver may rely on it, ignored by unaware ones
+/// - read by no code: to be seen in the qlog, whose object events list the properties (`extension_headers`)
+/// - not the LOC `Timestamp` of an fMP4 sample, which is its decode time
+// TODO 0xA000 is First Come First Served, IANA may allocate it: move to the application-specific range
+// 0x3800-0x3FFF (draft-ietf-moq-transport-19 §2.5), like `SAMPLE_DURATION_HEADER_ID`, and the qlog analysis with it
+pub(crate) const DEBUG_TIMESTAMP_ID: VarintKey = VarintKey::new(0xA000);
 
-/// Application-specific object property: fMP4 sample duration in LoC timestamp units.
+/// Object property: fMP4 sample duration in LoC timestamp units.
+/// - application-specific range (draft-ietf-moq-transport-19 §2.5), ignored by unaware receivers
 pub(crate) const SAMPLE_DURATION_HEADER_ID: VarintKey = VarintKey::new(0x3800);
 
 pub(crate) struct LocalTrack {
@@ -191,7 +195,7 @@ impl LocalTrack {
         }
     }
 
-    pub(crate) fn push_sample(&mut self, payload: &[u8], is_sync: bool, decode_time_us: u64, duration_us: u64, embed_publish_time: bool) {
+    pub(crate) fn push_sample(&mut self, payload: &[u8], is_sync: bool, decode_time_us: u64, duration_us: u64, debug_timestamp: bool) {
         let new_group = if self.group_interval_us > 0 {
             decode_time_us >= self.group_start_time_us + self.group_interval_us
         } else {
@@ -207,9 +211,9 @@ impl LocalTrack {
 
         let mut props = LocProperties::new();
         props.push(LocProperty::Timestamp(Timestamp(decode_time_us)));
-        if is_first_object_ever {
-            props.push(LocProperty::Timescale(Timescale(1_000_000)));
-        }
+        // on every object: without one its Timestamp is wall-clock time (draft-ietf-moq-loc-04 §2.3.1.1), and a
+        // subscriber starting later never sees the first object
+        props.push(LocProperty::Timescale(Timescale::WALL_CLOCK));
         if self.producer.next().object == 0
             && let Some(ref cfg) = self.codec_config {
                 props.push(if self.is_audio {
@@ -223,11 +227,7 @@ impl LocalTrack {
         if duration_us != 0 {
             properties.insert(KeyValuePair::Varint(SAMPLE_DURATION_HEADER_ID, duration_us));
         }
-        if embed_publish_time {
-            properties.insert(KeyValuePair::Varint(PUBLISH_TIME_HEADER_ID, unix_now_us()));
-        }
-
-        if !self.push_object(properties, payload) {
+        if !self.push_object(properties, payload, debug_timestamp) {
             warn!("cache full, dropping object at {:?}", self.producer.next());
         }
     }
@@ -248,28 +248,26 @@ impl LocalTrack {
     /// Writes what each `--out` of the track can, the first object expected where its subscriptions start.
     pub(crate) fn drain_outputs(&mut self) {
         let start = self.subscriptions.iter().filter_map(|s| s.start).min();
-        for out in &mut self.file_outputs { out.drain(&self.cache, start); }
+        for out in &mut self.file_outputs { out.drain(&self.cache, &self.track_properties, start); }
     }
 
-    pub(crate) fn push_line(&mut self, payload: &[u8], embed_timestamp: bool) {
-        let properties = if embed_timestamp {
-            let mut props = LocProperties::new();
-            props.push(LocProperty::Timestamp(Timestamp(unix_now_us())));
-            props.to_kvps()
-        } else {
-            Default::default()
-        };
+    /// A line: no LOC media, no properties but the debug timestamp.
+    pub(crate) fn push_line(&mut self, payload: &[u8], debug_timestamp: bool) {
         // Every line is its own single-object Group/Subgroup.
-        if !self.push_object(properties, payload) {
+        if !self.push_object(KeyValuePairs::new(), payload, debug_timestamp) {
             warn!("cache full, dropping line object at {:?}", self.producer.next());
             return;
         }
         self.producer.end_group(&mut self.cache);
     }
 
-    /// The next object of the current Group, in its one Subgroup. `false` means the cache can't take it and
-    /// nothing was written: the caller logs its own context-specific warning.
-    fn push_object(&mut self, properties: KeyValuePairs, payload: &[u8]) -> bool {
+    /// The next object of the current Group, in its one Subgroup, with a `DEBUG_TIMESTAMP_ID` if `debug_timestamp`.
+    /// `false` means the cache can't take it and nothing was written: the caller logs its own context-specific
+    /// warning.
+    fn push_object(&mut self, mut properties: KeyValuePairs, payload: &[u8], debug_timestamp: bool) -> bool {
+        if debug_timestamp {
+            properties.insert(KeyValuePair::Varint(DEBUG_TIMESTAMP_ID, unix_now_us()));
+        }
         let produced = Produced { properties, datagram: self.datagram, ..Produced::at(moq_core::Timestamp::now()) };
         self.producer.push(&mut self.cache, payload, produced).is_ok()
     }
@@ -535,7 +533,7 @@ impl FileInputState {
     /// `local`'s cache. Whether the input ended (`read` returned `Ok(0)`).
     /// - all, not one read: mio's epoll is edge-triggered, leftover bytes
     ///   would get no further READABLE and stall the writer
-    pub(crate) fn drain_into(&mut self, local: &mut LocalTrack, embed_timestamps: bool) -> bool {
+    pub(crate) fn drain_into(&mut self, local: &mut LocalTrack, debug_timestamp: bool) -> bool {
         let mut tmp = [0u8; 16384];
         let eof = loop {
             let n = match self.file.read(&mut tmp) {
@@ -565,14 +563,14 @@ impl FileInputState {
                     FileInputKind::Detecting => unreachable!(),
                 }
             }
-            self.push_pending(local, embed_timestamps);
+            self.push_pending(local, debug_timestamp);
         };
-        self.push_pending(local, embed_timestamps);
+        self.push_pending(local, debug_timestamp);
         if eof { local.close(); }
         eof
     }
 
-    fn push_pending(&mut self, local: &mut LocalTrack, embed_timestamps: bool) {
+    fn push_pending(&mut self, local: &mut LocalTrack, debug_timestamp: bool) {
         match &mut self.kind {
             FileInputKind::FMp4 { demuxer } => {
                 if let Some(ref err) = demuxer.error { error!("fMP4 demux error: {err}"); return; }
@@ -586,13 +584,12 @@ impl FileInputState {
                     local.timescale = ti.timescale;
                     local.codec_config = Some(cfg.clone());
                 }
-                let timescale = u128::from(local.timescale.max(1));
-                let to_us = |ticks: u128| u64::try_from(ticks * 1_000_000 / timescale).unwrap_or(u64::MAX);
+                let units = Timescale(local.timescale.max(1).into());
+                let to_us = |ticks| units.convert(ticks, Timescale::WALL_CLOCK);
                 while let Some(s) = demuxer.next_sample() {
-                    let start = u128::from(s.decode_time);
-                    let us = to_us(start);
-                    let duration_us = to_us(start + u128::from(s.duration)) - us;
-                    local.push_sample(&s.data, s.is_sync, us, duration_us, embed_timestamps);
+                    let us = to_us(s.decode_time);
+                    let duration_us = to_us(s.decode_time.saturating_add(u64::from(s.duration))) - us;
+                    local.push_sample(&s.data, s.is_sync, us, duration_us, debug_timestamp);
                 }
             }
             FileInputKind::LineDelimited { delimiter, line_buf } => {
@@ -600,7 +597,7 @@ impl FileInputState {
                 while let Some(pos) = line_buf.iter().position(|&b| b == sep) {
                     let line: Vec<u8> = line_buf.drain(..pos).collect();
                     line_buf.drain(..1);
-                    if !line.is_empty() { local.push_line(&line, embed_timestamps); }
+                    if !line.is_empty() { local.push_line(&line, debug_timestamp); }
                 }
             }
             FileInputKind::Detecting => {}
@@ -644,13 +641,14 @@ mod tests {
     }
 
     #[test]
-    fn only_first_object_has_timescale() {
+    fn every_object_has_timescale() {
         let mut track = LocalTrack::new(CacheArgs { depth: 16, max_obj: 64, avg_obj: 16, reserve: 0 });
         for i in 0..3 {
             track.push_sample(b"frame", i == 0, i * 1000, 0, false);
         }
-        assert!(props(&track, 0, 0).iter().any(|p| matches!(p, LocProperty::Timescale(_))));
-        assert!(!props(&track, 0, 1).iter().any(|p| matches!(p, LocProperty::Timescale(_))));
+        for object in 0..3 {
+            assert!(props(&track, 0, object).iter().any(|p| matches!(p, LocProperty::Timescale(_))));
+        }
     }
 
     /// A subscriber joining at any group start gets the codec config.

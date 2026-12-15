@@ -175,9 +175,9 @@ struct AppData {
     // `register_external` (see run()); kept alive here instead.
     sigusr1_source: Option<Signals>,
     sigusr2_source: Option<Signals>,
-    // From --timestamp. on_file_event (where line-delimited samples are
+    // From --debug-timestamp. on_file_event (where line-delimited samples are
     // pushed) is a non-capturing `fn` too, so it's read from here.
-    embed_timestamps: bool,
+    debug_timestamp: bool,
     // From the QLOGDIR environment variable, via clap (Args.qlog_dir). Read
     // by `setup_qlog`, which `EndpointConfig::setup_qlog` is now generic
     // over `AppData` for — see quiche_endpoint's `Endpoint::connect`/accept

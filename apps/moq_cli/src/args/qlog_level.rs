@@ -12,7 +12,7 @@ pub enum QlogLevelArg {
     Extra,
     /// None of quiche's own `quic:*`/`http3:*` events — only the `moqt:*`
     /// events moq_core writes itself. Enough for per-object analysis (object
-    /// created/parsed/received carry the embedded `--timestamp` used to join
+    /// created/parsed/received carry the embedded `--debug-timestamp` used to join
     /// server and client), at a fraction of the size and CPU: quiche's
     /// per-packet events outnumber the moqt ones by roughly 20x here.
     Moqt,
