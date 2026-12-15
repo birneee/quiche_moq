@@ -201,8 +201,8 @@ impl LocalTrack {
         } else {
             is_sync
         };
-        let is_first_object_ever = self.cache.is_empty();
-        if new_group && !is_first_object_ever {
+        if new_group {
+            // before the first object produced, ends nothing
             self.producer.end_group(&mut self.cache);
             if let Some(groups) = decode_time_us.checked_div(self.group_interval_us) {
                 self.group_start_time_us = groups * self.group_interval_us;
@@ -227,9 +227,7 @@ impl LocalTrack {
         if duration_us != 0 {
             properties.insert(KeyValuePair::Varint(SAMPLE_DURATION_HEADER_ID, duration_us));
         }
-        if !self.push_object(properties, payload, debug_timestamp) {
-            warn!("cache full, dropping object at {:?}", self.producer.next());
-        }
+        self.push_object(properties, payload, debug_timestamp);
     }
 
     /// The subscriber `request_id` on `cid` updated its Forward State or filter, `false` if it isn't one of the track.
@@ -253,30 +251,22 @@ impl LocalTrack {
 
     /// A line: no LOC media, no properties but the debug timestamp.
     pub(crate) fn push_line(&mut self, payload: &[u8], debug_timestamp: bool) {
-        // Every line is its own single-object Group/Subgroup.
-        if !self.push_object(KeyValuePairs::new(), payload, debug_timestamp) {
-            let location = self.producer.next();
-            warn!("cache full, dropping line object at {location:?}");
-            // A dropped datagram leaves a gap so later lines keep their sequence.
-            if self.datagram
-                && let Some(next_group) = location.group.checked_add(1)
-            {
-                self.producer.start_group(&mut self.cache, next_group);
-            }
-            return;
-        }
+        // Every line is its own single-object Group/Subgroup, also one left out.
+        self.push_object(KeyValuePairs::new(), payload, debug_timestamp);
         self.producer.end_group(&mut self.cache);
     }
 
     /// The next object of the current Group, in its one Subgroup, with a `DEBUG_TIMESTAMP_ID` if `debug_timestamp`.
-    /// `false` means the cache can't take it and nothing was written: the caller logs its own context-specific
-    /// warning.
-    fn push_object(&mut self, mut properties: KeyValuePairs, payload: &[u8], debug_timestamp: bool) -> bool {
+    /// One the cache can't take is left out, a gap the next object tells, see `Producer::push`.
+    fn push_object(&mut self, mut properties: KeyValuePairs, payload: &[u8], debug_timestamp: bool) {
         if debug_timestamp {
             properties.insert(KeyValuePair::Varint(DEBUG_TIMESTAMP_ID, unix_now_us()));
         }
         let produced = Produced { properties, datagram: self.datagram, ..Produced::at(moq_core::Timestamp::now()) };
-        self.producer.push(&mut self.cache, payload, produced).is_ok()
+        let location = self.producer.next();
+        if let Err(refused) = self.producer.push(&mut self.cache, payload, produced) {
+            warn!("{location:?} left out, the cache can't take it: {refused:?}");
+        }
     }
 
     /// Marks the last-pushed object as ending its Subgroup — call once the
@@ -615,11 +605,13 @@ impl FileInputState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use quiche_moq::wire::property::{PRIOR_GROUP_ID_GAP, PRIOR_OBJECT_ID_GAP};
 
-    #[test]
-    fn dropped_datagram_lines_leave_a_group_gap() {
+    /// Lines the cache can't take leave their Groups out, on streams and in datagrams alike.
+    #[rstest::rstest]
+    fn dropped_lines_leave_a_group_gap(#[values(false, true)] datagram: bool) {
         let mut track = LocalTrack::new(CacheArgs { depth: 4, max_obj: 2, avg_obj: 2, reserve: 0 });
-        track.datagram = true;
+        track.datagram = datagram;
         track.push_line(b"0", false);
         track.push_line(b"too large", false);
         track.push_line(b"also too large", false);
@@ -630,7 +622,34 @@ mod tests {
         assert!(track.cache.find(Location { group: 2, object: 0 }).is_none());
         let object = track.cache.find(Location { group: 3, object: 0 }).unwrap();
         assert_eq!(object.readable_from(0), b"3");
-        assert_eq!(object.properties().get_varint(quiche_moq::wire::property::PRIOR_GROUP_ID_GAP), Some(2));
+        assert_eq!(object.properties().get_varint(PRIOR_GROUP_ID_GAP), Some(2));
+    }
+
+    /// A sample the cache can't take is left out: the samples after it in its Group keep their Object IDs.
+    #[test]
+    fn a_dropped_sample_leaves_an_object_gap() {
+        let mut track = LocalTrack::new(CacheArgs { depth: 8, max_obj: 64, avg_obj: 64, reserve: 0 });
+        track.push_sample(b"key", true, 0, 0, false);
+        track.push_sample(&[0; 65], false, 1000, 0, false);
+        track.push_sample(b"delta", false, 2000, 0, false);
+
+        assert!(track.cache.find(Location { group: 0, object: 1 }).is_none());
+        let object = track.cache.find(Location { group: 0, object: 2 }).unwrap();
+        assert_eq!(object.readable_from(0), b"delta");
+        assert_eq!(object.properties().get_varint(PRIOR_OBJECT_ID_GAP), Some(1));
+    }
+
+    /// A first sample the cache can't take leaves its Group out: the next sync sample starts the next one, as for a
+    /// publisher whose cache took it.
+    #[test]
+    fn a_dropped_first_sample_leaves_its_group_out() {
+        let mut track = LocalTrack::new(CacheArgs { depth: 8, max_obj: 64, avg_obj: 64, reserve: 0 });
+        track.push_sample(&[0; 65], true, 0, 0, false);
+        track.push_sample(b"key", true, 1000, 0, false);
+
+        let object = track.cache.find(Location { group: 1, object: 0 }).unwrap();
+        assert_eq!(object.readable_from(0), b"key");
+        assert_eq!(object.properties().get_varint(PRIOR_GROUP_ID_GAP), Some(1));
     }
 
     fn props(track: &LocalTrack, group: u64, object: u64) -> Vec<LocProperty> {

@@ -268,7 +268,8 @@ impl Publication {
         &self.track
     }
 
-    /// The next object of the current group.
+    /// The next object of the current group. One the cache can't take is left out with [`Error::Object`]: its
+    /// location isn't used again, the next object tells the gap, see `moq_session::Producer::push`.
     pub fn send_object(&mut self, payload: &[u8]) -> Result<(), Error> {
         self.send_object_with(payload, ObjectOptions::default())
     }
