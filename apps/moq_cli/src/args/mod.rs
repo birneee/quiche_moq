@@ -1223,7 +1223,7 @@ mod tests {
         let arg: OutArg = "tos--video#format=fmp4".parse().unwrap();
         assert!(matches!(arg.output_kind, OutputKind::FMp4 { timestamps: OutputTimestamps::Source, .. }));
         let arg: OutArg = "tos--video#format=fmp4&timestamps=immediate".parse().unwrap();
-        assert!(matches!(arg.output_kind, OutputKind::FMp4 { timestamps: OutputTimestamps::Immediate { .. }, .. }));
+        assert!(matches!(arg.output_kind, OutputKind::FMp4 { timestamps: OutputTimestamps::Immediate, .. }));
         assert!("tos--video#format=fmp4&timestamps=paced".parse::<OutArg>().is_err());
         assert!("tos--video#timestamps=immediate".parse::<OutArg>().is_err());
         assert!("tos--video#format=fmp4&timestamps=smoothed".parse::<OutArg>().is_err());

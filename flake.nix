@@ -59,10 +59,11 @@
           cargoLock = {
             lockFile = ./Cargo.lock;
             outputHashes = {
-              "quiche_endpoint-0.1.0" = "sha256-jENeNMvcmxRV7gJpKOSC8X4pOmJdL9x6eWU8Xrw5cdE=";
-              "quiche_mio_runner-0.1.0" = "sha256-Wi1/6o1j5Iutl2ukykkVNGWOTfqSRlLkqqWOwsEaM5c=";
+              "quiche_endpoint-0.1.0" = "sha256-GHGdFpuNlohyMOYiGuTC6/OywsaqgEijewvsB1nQlY0=";
+              "quiche_mio_runner-0.1.0" = "sha256-nxDbe47pYhbQQ0Ex5lygiu87EY94CSi3fpms2a/n/9w=";
               # the quiche fork, one hash for all of its crates
-              "octets-0.3.6" = "sha256-URJo1AFpuCJNtSKcvo9RIQMyl6XuM6iiFqQq8/otIWo=";            };
+              "octets-0.3.7" = "sha256-GpxGk6WogM9HFr1SBuoZtiGrf7sYH4he/RvSiMVH49U=";
+            };
           };
           # Git-tracked files only (drops target/, .direnv/, drafts/, qlog/*.sqlog
           # etc. via .gitignore), minus tracked dirs/files that aren't part of the
