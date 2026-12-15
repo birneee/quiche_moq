@@ -1490,7 +1490,7 @@ dependencies = [
  "anstream",
  "anstyle",
  "env_filter",
- "jiff",
+ "jiff 0.2.22",
  "log",
 ]
 
@@ -2174,12 +2174,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 
 [[package]]
-name = "humantime"
-version = "2.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "135b12329e5e3ce057a9f972339ea52bc954fe1e9358ef27f95e89716fbc5424"
-
-[[package]]
 name = "hybrid-array"
 version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2445,12 +2439,9 @@ dependencies = [
 
 [[package]]
 name = "intrusive-collections"
-version = "0.9.7"
+version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "189d0897e4cbe8c75efedf3502c18c887b05046e59d28404d4d8e46cbc4d1e86"
-dependencies = [
- "memoffset 0.9.1",
-]
+checksum = "4275b20e6057cd7733fd8df8a5a31701e4fe44497dad0f3fa0e1c4fb971506be"
 
 [[package]]
 name = "io-uring"
@@ -2690,11 +2681,34 @@ version = "0.2.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "819b44bc7c87d9117eb522f14d46e918add69ff12713c475946b0a29363ed1c2"
 dependencies = [
- "jiff-static",
+ "jiff-static 0.2.22",
  "log",
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
+]
+
+[[package]]
+name = "jiff"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec"
+dependencies = [
+ "jiff-core",
+ "jiff-static 1.1.1",
+ "log",
+ "portable-atomic",
+ "portable-atomic-util",
+ "serde_core",
+]
+
+[[package]]
+name = "jiff-core"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1f918f02a7e79250969f68b51dd20caaf737427f9d48d66067690338cbce62c"
+dependencies = [
+ "log",
 ]
 
 [[package]]
@@ -2706,6 +2720,18 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.117",
+]
+
+[[package]]
+name = "jiff-static"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b59343d353d716f83000dd6cb7aad197cdb44001e4ada78d71f93d4e57bb851b"
+dependencies = [
+ "jiff-core",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.3",
 ]
 
 [[package]]
@@ -3908,8 +3934,8 @@ dependencies = [
 
 [[package]]
 name = "octets"
-version = "0.3.6"
-source = "git+https://github.com/birneee/quiche.git?branch=moq-combined#91f6b8c77cad183fc4f905b6003e9a409b1a14f6"
+version = "0.3.7"
+source = "git+https://github.com/birneee/quiche.git?branch=moq-combined#2a7bf97df10218486bb849b60b9ee2f31ce025e6"
 
 [[package]]
 name = "once_cell"
@@ -4358,10 +4384,10 @@ dependencies = [
 
 [[package]]
 name = "qlog"
-version = "0.18.0"
-source = "git+https://github.com/birneee/quiche.git?branch=moq-combined#91f6b8c77cad183fc4f905b6003e9a409b1a14f6"
+version = "0.18.2"
+source = "git+https://github.com/birneee/quiche.git?branch=moq-combined#2a7bf97df10218486bb849b60b9ee2f31ce025e6"
 dependencies = [
- "humantime",
+ "jiff 1.1.1",
  "serde",
  "serde_json",
  "serde_with",
@@ -4384,10 +4410,11 @@ dependencies = [
 
 [[package]]
 name = "quiche"
-version = "0.29.3"
-source = "git+https://github.com/birneee/quiche.git?branch=moq-combined#91f6b8c77cad183fc4f905b6003e9a409b1a14f6"
+version = "0.30.1"
+source = "git+https://github.com/birneee/quiche.git?branch=moq-combined#2a7bf97df10218486bb849b60b9ee2f31ce025e6"
 dependencies = [
  "boring",
+ "boring-sys",
  "bytes",
  "debug_panic",
  "either",
@@ -4410,7 +4437,7 @@ dependencies = [
 [[package]]
 name = "quiche_endpoint"
 version = "0.1.0"
-source = "git+https://github.com/birneee/quiche_endpoint#c68b161c01a73de779f6cbc7781f0b2057784cfd"
+source = "git+https://github.com/birneee/quiche_endpoint#59ac5be6f89bdc00e65153b07d4493fd358ac7f9"
 dependencies = [
  "boring",
  "log",

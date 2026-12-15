@@ -129,14 +129,14 @@ impl Stream {
                     }
                 }
                 h3::Error::Done => {
-                    // A reset after an out-of-order FIN can finish the receive
-                    // side without leaving a readable reset to report.
-                    if self.quic_finished || quic.stream_finished(self.stream_id) {
+                    if self.quic_finished {
+                        // FIN was already read (0 bytes + fin in a previous call);
+                        // subsequent stream_recv returns Done — treat as Fin.
                         Err(Error::Fin)
                     } else {
                         Err(Error::Done)
                     }
-                }
+                },
                 e => Err(e.into()),
             },
         }

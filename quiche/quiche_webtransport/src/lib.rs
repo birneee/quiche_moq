@@ -208,6 +208,31 @@ mod tests {
         assert!(matches!(result, Err(Error::StreamReset(7))), "{result:?}");
     }
 
+    /// A reset after a FIN that overtook lost data is reported with its code, not as the stream's end.
+    #[test]
+    fn reset_after_a_fin_ahead_of_lost_data() {
+        let (mut pipe, mut c_h3, mut c_wt, mut s_h3, mut s_wt, wt_session_id) = _init_webtransport_pipe();
+        let mut b = [0u8; 100];
+        let id = c_wt.open_stream(wt_session_id, &mut c_h3, &mut pipe.client, false).unwrap();
+        c_wt.stream_send(id, &mut c_h3, &mut pipe.client, b"x", false).unwrap();
+        pipe.advance().unwrap();
+        assert!(matches!(s_h3.poll(&mut pipe.server), Err(h3::Error::Done)));
+        s_wt.poll(&mut s_h3, &mut pipe.server);
+        assert_eq!(s_wt.recv_stream(id, wt_session_id, &mut s_h3, &mut pipe.server, &mut b).unwrap(), 1);
+
+        c_wt.stream_send(id, &mut c_h3, &mut pipe.client, b"lost", false).unwrap();
+        pipe.client.send(&mut [0u8; 1500]).unwrap();
+        c_wt.stream_send(id, &mut c_h3, &mut pipe.client, b"", true).unwrap();
+        pipe.advance().unwrap();
+        let result = s_wt.recv_stream(id, wt_session_id, &mut s_h3, &mut pipe.server, &mut b);
+        assert!(matches!(result, Err(Error::Done)), "the data before the FIN is missing: {result:?}");
+
+        c_wt.shutdown_stream(id, quiche::Shutdown::Write, 7, &mut c_h3, &mut pipe.client).unwrap();
+        pipe.advance().unwrap();
+        let result = s_wt.recv_stream(id, wt_session_id, &mut s_h3, &mut pipe.server, &mut b);
+        assert!(matches!(result, Err(Error::StreamReset(7))), "{result:?}");
+    }
+
     /// `recv_stream` must remove the stream from `Connection::streams` as
     /// soon as it reports `Fin` — no periodic GC sweep needed to reclaim it.
     #[test]
