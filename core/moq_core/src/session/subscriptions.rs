@@ -20,7 +20,7 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
             group_order: options.group_order,
             forward: options.forward,
             filter: options.filter,
-            object_delivery_timeout: options.delivery_timeout,
+            object_delivery_timeout: options.object_delivery_timeout,
             subgroup_delivery_timeout: options.subgroup_delivery_timeout,
             rendezvous_timeout: options.rendezvous_timeout,
             ..SubscribeMessage::new(request_id, namespace_trackname.clone())
@@ -94,13 +94,13 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
 
     /// Send a REQUEST_UPDATE to change the DELIVERY_TIMEOUT on an existing upstream subscription.
     /// It can't remove one: an update without the parameter keeps it.
-    pub fn request_update_delivery_timeout(
+    pub fn request_update_object_delivery_timeout(
         &mut self,
         subscription: &Subscription<Q>,
-        delivery_timeout: u64,
+        object_delivery_timeout: u64,
         t: &mut impl Transport,
     ) -> Result<()> {
-        self.send_request_update(subscription, |update| update.object_delivery_timeout = Some(delivery_timeout), t)?;
+        self.send_request_update(subscription, |update| update.object_delivery_timeout = Some(object_delivery_timeout), t)?;
         Ok(())
     }
 
@@ -173,13 +173,13 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
         options.priority = update.subscriber_priority.unwrap_or(options.priority);
         options.forward = update.forward.unwrap_or(options.forward);
         options.filter = update.filter.unwrap_or(options.filter);
-        options.delivery_timeout = update.object_delivery_timeout.or(options.delivery_timeout);
+        options.object_delivery_timeout = update.object_delivery_timeout.or(options.object_delivery_timeout);
         options.subgroup_delivery_timeout = update.subgroup_delivery_timeout.or(options.subgroup_delivery_timeout);
         if !version.request_update_has_parameters() {
             update.subscriber_priority = Some(options.priority);
             update.forward = Some(options.forward);
             update.filter = Some(options.filter);
-            update.object_delivery_timeout = options.delivery_timeout;
+            update.object_delivery_timeout = options.object_delivery_timeout;
         }
         let request_id = wire_request_id.unwrap_or_else(|| self.local_request_id());
         self.send_update(existing_request_id, request_id, update, t)?;
@@ -510,7 +510,7 @@ pub struct SubscribeOptions {
     /// (draft-ietf-moq-transport-19 §7.1).
     pub group_order: Option<GroupOrder>,
     /// OBJECT_DELIVERY_TIMEOUT in milliseconds
-    pub delivery_timeout: Option<u64>,
+    pub object_delivery_timeout: Option<u64>,
     /// SUBGROUP_DELIVERY_TIMEOUT in milliseconds, draft 18 on
     pub subgroup_delivery_timeout: Option<u64>,
     pub filter: LocationFilter,
@@ -522,6 +522,6 @@ pub struct SubscribeOptions {
 
 impl Default for SubscribeOptions {
     fn default() -> Self {
-        Self { priority: DEFAULT_SUBSCRIBER_PRIORITY, group_order: None, delivery_timeout: None, subgroup_delivery_timeout: None, filter: LocationFilter::LargestObject, forward: true, rendezvous_timeout: None }
+        Self { priority: DEFAULT_SUBSCRIBER_PRIORITY, group_order: None, object_delivery_timeout: None, subgroup_delivery_timeout: None, filter: LocationFilter::LargestObject, forward: true, rendezvous_timeout: None }
     }
 }

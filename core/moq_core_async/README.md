@@ -22,7 +22,7 @@ A track is a `Track`: the cache of its objects ([`moq_session`](../moq_session),
   timestamp, at the sender's pace, after a delay that adapts to how late they arrive, see
   [`moq_playback`](../moq_playback). Tracks of one buffer play in sync. An object still arriving when a later one
   is due is skipped, and no longer received: its stream is canceled. `max_delay` is sent as the delivery timeout,
-  which a publisher reads by `request.delivery_timeout()`
+  which a publisher reads by `request.object_delivery_timeout()`
 - join: `session.subscribe_joining(track, 0)` also fetches the current group from its start, so a decoder starts
   at once with its keyframe; `next_object()` returns what was fetched first. Without a jitter buffer, which would
   skip what is fetched as late. A publisher answers such a

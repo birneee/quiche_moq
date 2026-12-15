@@ -217,7 +217,7 @@ pub struct MoqTransportSession<Q: DropQueue = LocalDropQueue> {
 const STRAY_STREAM_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Minimum spacing between `handle()`'s open-subgroup sweeps.
-/// - caps sweep rate at 200/s; real delivery_timeout/max_cache_duration values are tens of ms+, so the lag is not observable
+/// - caps sweep rate at 200/s; real object_delivery_timeout/max_cache_duration values are tens of ms+, so the lag is not observable
 const STREAM_SWEEP_INTERVAL: Duration = Duration::from_millis(5);
 
 /// From draft 17: how many of the peer's Request IDs may arrive ahead of a missing one.
@@ -596,7 +596,7 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
     }
 
     /// When `handle()` must run again even without I/O, `None` if nothing is
-    /// pending: subgroup expiry (`delivery_timeout`/`max_cache_duration`),
+    /// pending: subgroup expiry (`object_delivery_timeout`/`max_cache_duration`),
     /// PUBLISH_DONE and stray stream timeouts, padding rate limit.
     pub fn timeout_at(&self) -> Option<Timestamp> {
         let padding = self.out_padding_stream.as_ref().and_then(|p| p.next_write_at());

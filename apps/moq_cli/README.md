@@ -82,4 +82,8 @@ publisher also sends each sample's duration (object property `0x3800`, in LoC
 timestamp units), so a gap in delivery does not lengthen the recovery sample.
 `--out NS--TRACK#format=fmp4&timestamps=immediate` writes the time each sample
 is written instead, so a player plays it immediately and latency doesn't build
-up after a stall. Neither delays a write.
+up after a stall. Neither delays a write. Each `--out` times objects out like a
+subscription: `&object_delivery_timeout=MS` skips an object the output gets to
+longer than that after it began arriving, and the rest of its subgroup, so an
+output that falls behind catches up; the publisher's OBJECT_DELIVERY_TIMEOUT
+applies if smaller.

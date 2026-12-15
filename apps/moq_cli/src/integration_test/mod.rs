@@ -68,6 +68,29 @@ fn wait_for_file_len(path: &Path, expected_len: usize, timeout: Duration) -> Vec
     }
 }
 
+/// A FIFO at `path`, its reader to be opened later: until then a writer fills its buffer and blocks.
+fn fifo(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+}
+
+/// What arrives on the FIFO at `path` until nothing more does for `quiet`, at most 5 s.
+fn read_fifo(path: &Path, quiet: Duration) -> Vec<u8> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut fifo = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path).unwrap();
+    let (deadline, mut last) = (std::time::Instant::now() + Duration::from_secs(5), std::time::Instant::now());
+    let (mut read, mut chunk) = (Vec::new(), [0u8; 65536]);
+    while last.elapsed() < quiet && std::time::Instant::now() < deadline {
+        match fifo.read(&mut chunk) {
+            Ok(n) if n > 0 => { read.extend_from_slice(&chunk[..n]); last = std::time::Instant::now(); }
+            _ => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+    read
+}
+
 /// A `--sub` entry for `track`, the common case (SUBSCRIBE with default options).
 fn sub_arg(track: &NamespaceTrackname) -> SubArg {
     SubArg { track: TrackPattern::Exact(track.clone()), options: SubArg::default_options(), passive: false, multi: false, race: false, race_mode: RaceMode::default() }
@@ -81,7 +104,7 @@ fn sub_arg_multi(track: &NamespaceTrackname) -> SubArg {
 
 /// A `--out` entry draining `track`'s cache to `file`, the common case.
 fn out_arg(track: &NamespaceTrackname, file: std::path::PathBuf) -> OutArg {
-    OutArg { track: track.clone(), file: Some(file), output_kind: crate::file_output::OutputKind::auto(b'\n'), max_jitter: None }
+    OutArg { track: track.clone(), file: Some(file), output_kind: crate::file_output::OutputKind::auto(b'\n'), max_jitter: None, object_delivery_timeout: None }
 }
 
 /// A passive `--pub` entry (standby track buffer, fed via a companion `--in`).

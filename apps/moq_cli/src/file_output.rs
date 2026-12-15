@@ -12,6 +12,11 @@
 //! An object arriving after a later one was written is dropped. With a maximum jitter (`#max_jitter`) an object waits
 //! while an earlier one may still arrive: until a jitter buffer of that maximum delay plays it, by its LOC timestamp,
 //! else that long after it arrived. What is known not to exist, `ObjectCache::first_possible`, isn't waited for.
+//!
+//! An output times objects out like a subscription (draft-ietf-moq-transport-19 §8): of its own
+//! OBJECT_DELIVERY_TIMEOUT (`#object_delivery_timeout`) and the publisher's, Track Properties, the smaller applies. An
+//! object the output gets to longer than that after its first byte arrived isn't written, and neither is the rest of
+//! its Subgroup; of a datagram only the object.
 
 use std::fs::File;
 use std::io::Write;
@@ -22,6 +27,7 @@ use log::warn;
 use moq_loc::{LocProperties, Timescale, Timestamp};
 use moq_object_cache::{CachedObjectRef, ObjectCache, ObjectState};
 use moq_playback::{Arrival, JitterBuffer};
+use moq_core::DeliveryTimeouts;
 use moq_wire::object::ObjectStatus;
 use crate::fmp4_write;
 use crate::local_track::SAMPLE_DURATION_HEADER_ID;
@@ -96,6 +102,12 @@ pub struct FileOutputState {
     kind: OutputKind,
     /// Cursor: location of the last object written to `file` or passed over.
     last_written: Option<Location>,
+    /// This output's delivery timeouts, like a subscriber's.
+    delivery_timeouts: DeliveryTimeouts,
+    /// The Subgroups an object of timed out, `(group, subgroup)`: the rest of each isn't written.
+    timed_out_subgroups: Vec<(u64, u64)>,
+    /// The next object to write and since when the output could write it, what its timeout counts.
+    next: Option<(Location, Instant)>,
     /// Encoded bytes of the object currently being written to `file` — a
     /// copy taken at `stage_object()` time, since the upstream cache may
     /// evict the object before a blocking sink finishes draining it. Never holds more
@@ -114,10 +126,16 @@ pub struct FileOutputState {
 }
 
 impl FileOutputState {
-    /// Without `max_jitter` an object is written once it is the next one cached.
-    pub fn new(file: File, kind: OutputKind, max_jitter: Option<Duration>) -> Self {
+    /// Without `max_jitter` an object is written once it is the next one cached. `object_delivery_timeout` is this
+    /// output's own, 0 none.
+    pub fn new(file: File, kind: OutputKind, max_jitter: Option<Duration>, object_delivery_timeout: Option<Duration>) -> Self {
         let jitter = max_jitter.map(|max| JitterBuffer::new(Duration::ZERO, max));
-        Self { file, kind, last_written: None, buf: Vec::new(), buf_offset: 0, jitter, head: None, due: None }
+        Self {
+            file, kind, last_written: None,
+            delivery_timeouts: DeliveryTimeouts { object: object_delivery_timeout, subgroup: None },
+            timed_out_subgroups: Vec::new(), next: None,
+            buf: Vec::new(), buf_offset: 0, jitter, head: None, due: None,
+        }
     }
 
     /// When an object waiting for earlier ones is due, see `drain`.
@@ -135,12 +153,13 @@ impl FileOutputState {
         drain_pending(&self.file, &mut self.buf, &mut self.buf_offset);
         if !self.buf.is_empty() { return; }
 
-        loop {
-            let obj = match cache.next_after(self.last_written) {
-                Some(o) if o.state() != ObjectState::Progressing => o,
-                _ => break,
-            };
+        while let Some(obj) = cache.next_after(self.last_written) {
             let loc = obj.location();
+            if self.timed_out(&obj, track_properties) {
+                self.last_written = Some(loc);
+                continue;
+            }
+            if obj.state() == ObjectState::Progressing { break; }
             if let Some(due) = self.wait(cache, track_properties, &obj, start) {
                 self.due = Some(due);
                 return;
@@ -160,6 +179,30 @@ impl FileOutputState {
             drain_pending(&self.file, &mut self.buf, &mut self.buf_offset);
             if !self.buf.is_empty() { return; }
         }
+    }
+
+    /// Whether `obj`, the next one, isn't to be written: its Subgroup timed out, or the output got to it longer than
+    /// the delivery timeout after its first byte arrived, which times out the rest of its Subgroup too. An object
+    /// still arriving while the output waits for it isn't late, as a relay forwards it from its first byte.
+    fn timed_out(&mut self, obj: &CachedObjectRef<'_>, track_properties: &KeyValuePairs) -> bool {
+        let loc = obj.location();
+        let subgroup = (!obj.datagram()).then_some((loc.group, obj.subgroup_id()));
+        self.timed_out_subgroups.retain(|&(group, _)| group >= loc.group);
+        if subgroup.is_some_and(|subgroup| self.timed_out_subgroups.contains(&subgroup)) {
+            return true;
+        }
+        let reached = match self.next {
+            Some((next, since)) if next == loc => since,
+            _ => self.next.insert((loc, Instant::now())).1,
+        };
+        // TODO the publisher's timeouts given on the first object of a Subgroup override the track's for it (§8)
+        let timeouts = self.delivery_timeouts.shorter(DeliveryTimeouts::of_properties(track_properties));
+        let late = reached.saturating_duration_since(obj.received_at().instant());
+        if timeouts.object_expiry(obj.datagram()).is_none_or(|timeout| late <= timeout) {
+            return false;
+        }
+        self.timed_out_subgroups.extend(subgroup);
+        true
     }
 
     /// When `obj`, the next cached object, is due while an object before it may still arrive, `None` to write it
@@ -316,6 +359,12 @@ mod tests {
         cache.mark_end_of_group(location);
     }
 
+    /// A complete object of `subgroup` whose first byte arrived `age` ago.
+    fn put(cache: &mut ObjectCache, location: Location, subgroup: u64, payload: &[u8], age: Duration) {
+        let new = NewObject { subgroup_id: subgroup, ..NewObject::new(location, payload.len(), moq_wire::Timestamp::now() - age) };
+        put_object(cache, new, payload);
+    }
+
     /// A LoC video object of one byte, the first of a group with the codec config.
     fn put_video(cache: &mut ObjectCache, location: Location, timestamp: Option<u64>) {
         let mut properties = LocProperties::new();
@@ -329,13 +378,13 @@ mod tests {
         put_object(cache, new, b"x");
     }
 
-    fn output(kind: OutputKind, max_jitter: Option<Duration>) -> (FileOutputState, tempfile::NamedTempFile) {
+    fn output(kind: OutputKind, max_jitter: Option<Duration>, object_delivery_timeout: Option<Duration>) -> (FileOutputState, tempfile::NamedTempFile) {
         let file = tempfile::NamedTempFile::new().unwrap();
-        (FileOutputState::new(file.reopen().unwrap(), kind, max_jitter), file)
+        (FileOutputState::new(file.reopen().unwrap(), kind, max_jitter, object_delivery_timeout), file)
     }
 
     fn lines(max_jitter: Option<Duration>) -> (FileOutputState, tempfile::NamedTempFile) {
-        output(OutputKind::lines(b'\n'), max_jitter)
+        output(OutputKind::lines(b'\n'), max_jitter, None)
     }
 
     fn written(file: &tempfile::NamedTempFile) -> String {
@@ -358,6 +407,75 @@ mod tests {
 
     fn decode_times(file: &tempfile::NamedTempFile) -> Vec<u64> {
         samples(file).iter().map(|sample| sample.decode_time).collect()
+    }
+
+    const OLD: Duration = Duration::from_secs(1);
+    const TIMEOUT: Duration = Duration::from_millis(100);
+
+    /// An object timed out isn't written, nor the rest of its Subgroup; another Subgroup and the next Group are.
+    #[test]
+    fn a_timed_out_object_ends_its_subgroup() {
+        let mut cache = ObjectCache::new(8, 64, 64);
+        put(&mut cache, loc(0, 0), 0, b"a0", Duration::ZERO);
+        put(&mut cache, loc(0, 1), 0, b"a1", OLD);
+        put(&mut cache, loc(0, 2), 0, b"a2", Duration::ZERO);
+        put(&mut cache, loc(0, 3), 1, b"b3", Duration::ZERO);
+        put(&mut cache, loc(1, 0), 0, b"c0", Duration::ZERO);
+        let (mut out, file) = output(OutputKind::lines(b'\n'), None, Some(TIMEOUT));
+        out.drain(&cache, &KeyValuePairs::new(), None);
+        assert_eq!(written(&file), "a0\nb3\nc0\n");
+    }
+
+    /// An object still arriving when the output gets to it isn't late, however long it takes.
+    #[test]
+    fn an_object_arriving_slowly_is_not_late() {
+        let mut cache = ObjectCache::new(8, 64, 64);
+        cache.begin(NewObject::new(loc(0, 0), 2, moq_wire::Timestamp::now())).unwrap();
+        let (mut out, file) = output(OutputKind::lines(b'\n'), None, Some(TIMEOUT));
+        out.drain(&cache, &KeyValuePairs::new(), None);
+        std::thread::sleep(TIMEOUT * 2);
+        let mut object = cache.find_mut(loc(0, 0)).unwrap();
+        object.unfilled().copy_from_slice(b"a0");
+        object.advance_write_pos(2);
+        object.note_completed(moq_wire::Timestamp::now());
+        out.drain(&cache, &KeyValuePairs::new(), None);
+        assert_eq!(written(&file), "a0\n");
+    }
+
+    /// Like a subscription's: of the output's and the publisher's, a Track Property, the smaller applies, 0 is none.
+    #[test]
+    fn the_smaller_of_the_outputs_and_the_publishers_timeout_applies() {
+        use moq_wire::property::OBJECT_DELIVERY_TIMEOUT;
+        let publisher = |millis| [moq_wire::KeyValuePair::Varint(OBJECT_DELIVERY_TIMEOUT, millis)].into_iter().collect::<KeyValuePairs>();
+        for (own, track, written_out) in [
+            (None, KeyValuePairs::new(), "a\n"),
+            (Some(TIMEOUT), KeyValuePairs::new(), ""),
+            (None, publisher(100), ""),
+            (Some(Duration::from_secs(10)), publisher(100), ""),
+            (Some(Duration::ZERO), publisher(0), "a\n"),
+        ] {
+            let mut cache = ObjectCache::new(8, 64, 64);
+            put(&mut cache, loc(0, 0), 0, b"a", OLD);
+            let (mut out, file) = output(OutputKind::lines(b'\n'), None, own);
+            out.drain(&cache, &track, None);
+            assert_eq!(written(&file), written_out, "own {own:?}, publisher's {track:?}");
+        }
+    }
+
+    /// A datagram belongs to no Subgroup: only itself times out, also by the publisher's SUBGROUP_DELIVERY_TIMEOUT.
+    #[test]
+    fn a_timed_out_datagram_is_dropped_alone() {
+        use moq_wire::property::SUBGROUP_DELIVERY_TIMEOUT;
+        let publisher: KeyValuePairs = [moq_wire::KeyValuePair::Varint(SUBGROUP_DELIVERY_TIMEOUT, 100)].into_iter().collect();
+        for (own, track) in [(Some(TIMEOUT), KeyValuePairs::new()), (None, publisher)] {
+            let mut cache = ObjectCache::new(8, 64, 64);
+            for (object, age, payload) in [(0, OLD, b"0"), (1, Duration::ZERO, b"1")] {
+                put_object(&mut cache, NewObject { datagram: true, ..NewObject::new(loc(0, object), 1, moq_wire::Timestamp::now() - age) }, payload);
+            }
+            let (mut out, file) = output(OutputKind::lines(b'\n'), None, own);
+            out.drain(&cache, &track, None);
+            assert_eq!(written(&file), "1\n", "own {own:?}, publisher's {track:?}");
+        }
     }
 
     /// Without a maximum jitter, an object arriving after a later one was written is dropped.
@@ -429,7 +547,7 @@ mod tests {
 
     #[test]
     fn fmp4_timestamps_are_the_sources_by_default() {
-        let (mut out, file) = output(OutputKind::fmp4(OutputTimestamps::Source), None);
+        let (mut out, file) = output(OutputKind::fmp4(OutputTimestamps::Source), None, None);
         let mut track = video_track();
         track.push_sample(b"first", true, 10_000, 0, false);
         out.drain(&track.cache, &KeyValuePairs::new(), None);
@@ -440,7 +558,7 @@ mod tests {
 
     #[test]
     fn fmp4_immediate_timestamps_are_the_time_since_the_first_written() {
-        let (mut out, file) = output(OutputKind::fmp4(OutputTimestamps::Immediate), None);
+        let (mut out, file) = output(OutputKind::fmp4(OutputTimestamps::Immediate), None, None);
         let mut track = video_track();
         track.push_sample(b"first", true, 10_000, 0, false);
         out.drain(&track.cache, &KeyValuePairs::new(), None);
@@ -454,7 +572,7 @@ mod tests {
 
     #[test]
     fn fmp4_immediate_timestamps_increase_through_a_backlog() {
-        let (mut out, file) = output(OutputKind::fmp4(OutputTimestamps::Immediate), None);
+        let (mut out, file) = output(OutputKind::fmp4(OutputTimestamps::Immediate), None, None);
         let mut track = video_track();
         for index in 0..5 {
             track.push_sample(b"frame", index == 0, index * 33_333, 0, false);
@@ -471,7 +589,7 @@ mod tests {
         for (object, timestamp) in [(0, Some(1_000)), (1, Some(2_000)), (2, None)] {
             put_video(&mut cache, loc(0, object), timestamp);
         }
-        let (mut out, file) = output(OutputKind::fmp4(OutputTimestamps::Source), None);
+        let (mut out, file) = output(OutputKind::fmp4(OutputTimestamps::Source), None, None);
         out.drain(&cache, &KeyValuePairs::new(), None);
         assert_eq!(decode_times(&file), [1_000, 2_000, 3_000]);
     }
@@ -489,7 +607,7 @@ mod tests {
         let mut track = LocalTrack::new(crate::args::CacheArgs { depth: 8, max_obj: 1024, avg_obj: 64, reserve: 0 });
         assert!(input.drain_into(&mut track, false));
 
-        let (mut out, file) = output(OutputKind::fmp4(OutputTimestamps::Source), None);
+        let (mut out, file) = output(OutputKind::fmp4(OutputTimestamps::Source), None, None);
         out.drain(&track.cache, &KeyValuePairs::new(), None);
         let samples: Vec<(u64, u32)> = samples(&file).iter().map(|sample| (sample.decode_time, sample.duration)).collect();
         assert_eq!(samples, [(0, 16_666), (8_000_000, 25_000), (8_025_000, 16_666)]);
@@ -501,7 +619,7 @@ mod tests {
         for (location, dts) in [(loc(0, 0), 0), (loc(0, 1), 16_666), (loc(8, 0), 8_000_000)] {
             put_video(&mut cache, location, Some(dts));
         }
-        let (mut out, file) = output(OutputKind::fmp4(OutputTimestamps::Source), None);
+        let (mut out, file) = output(OutputKind::fmp4(OutputTimestamps::Source), None, None);
         out.drain(&cache, &KeyValuePairs::new(), None);
         let samples: Vec<(u64, u32)> = samples(&file).iter().map(|sample| (sample.decode_time, sample.duration)).collect();
         assert_eq!(samples, [(0, 0), (16_666, 16_666), (8_000_000, 16_666)]);
@@ -516,7 +634,7 @@ mod tests {
         cache.find_mut(loc(0, 1)).unwrap().set_status(ObjectStatus::EndOfGroup);
         put_video(&mut cache, loc(1, 0), Some(20_000));
         put_video(&mut cache, loc(1, 1), Some(40_000));
-        let (mut out, file) = output(OutputKind::fmp4(OutputTimestamps::Source), None);
+        let (mut out, file) = output(OutputKind::fmp4(OutputTimestamps::Source), None, None);
         out.drain(&cache, &KeyValuePairs::new(), None);
         let durations: Vec<u32> = samples(&file).iter().map(|sample| sample.duration).collect();
         assert_eq!(durations, [0, 20_000, 20_000]);
@@ -596,8 +714,7 @@ mod tests {
                 cancel_abandoned(cache, &[], &mut stats, loc);
             }
         };
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let mut out = FileOutputState::new(file.reopen().unwrap(), OutputKind::fmp4(OutputTimestamps::Source), None);
+        let (mut out, file) = output(OutputKind::fmp4(OutputTimestamps::Source), None, None);
         tick(&mut pipe, &mut cache);
         out.drain(&cache, &KeyValuePairs::new(), None);
         assert_eq!(out.last_written, Some(first));

@@ -36,16 +36,16 @@ test_webtransport_moq_versions! {
 }
 
 #[test]
-fn delivery_timeout() {
+fn object_delivery_timeout() {
     let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_moq_pipe(config);
 
-    // Subscriber requests with a 5000ms delivery_timeout.
+    // Subscriber requests with a 5000ms object_delivery_timeout.
     let mut client = p.client();
-    let subscription = client.session.subscribe(&"n1--t1".parse().unwrap(), SubscribeOptions { delivery_timeout: Some(5000), ..Default::default() }, &mut client.t).unwrap();
+    let subscription = client.session.subscribe(&"n1--t1".parse().unwrap(), SubscribeOptions { object_delivery_timeout: Some(5000), ..Default::default() }, &mut client.t).unwrap();
     p.advance().unwrap();
 
-    // Publisher sees the delivery_timeout in the SUBSCRIBE.
+    // Publisher sees the object_delivery_timeout in the SUBSCRIBE.
     let publication = {
         let mut s = p.server();
         let request = next_subscribe(s.session);
@@ -67,9 +67,9 @@ fn delivery_timeout() {
     let result = server.session.send_obj_hdr(track_alias, OutgoingObject { received_at: Some(old), ..OutgoingObject::new(Location { group: 1, object: 0 }, 0, 5) }, &mut server.t);
     assert!(matches!(result, Err(Error::ObjectExpired)), "expected ObjectExpired, got {:?}", result);
 
-    // Subscriber sends REQUEST_UPDATE increasing the delivery_timeout to 60 seconds.
+    // Subscriber sends REQUEST_UPDATE increasing the object_delivery_timeout to 60 seconds.
     let mut client = p.client();
-    client.session.request_update_delivery_timeout(&subscription, 60_000, &mut client.t).unwrap();
+    client.session.request_update_object_delivery_timeout(&subscription, 60_000, &mut client.t).unwrap();
     p.advance().unwrap();
 
     // After updating, the 10-second-old object is within the new 60s timeout.
@@ -110,12 +110,12 @@ fn max_cache_duration() {
     assert!(matches!(result, Err(Error::ObjectExpired)), "expected ObjectExpired, got {:?}", result);
 }
 
-/// Models `moq_cli::node`'s relay delivery_timeout aggregation: a
-/// relay subscribes upstream with the max `delivery_timeout` across all of
+/// Models `moq_cli::node`'s relay object_delivery_timeout aggregation: a
+/// relay subscribes upstream with the max `object_delivery_timeout` across all of
 /// its downstream subscribers, and raises that subscription's
-/// delivery_timeout via REQUEST_UPDATE if a later subscriber needs more
+/// object_delivery_timeout via REQUEST_UPDATE if a later subscriber needs more
 /// leniency than the relay originally requested. This exercises the exact
-/// `subscribe` + `request_update_delivery_timeout` sequence the relay's
+/// `subscribe` + `request_update_object_delivery_timeout` sequence the relay's
 /// aggregation logic performs against the upstream publisher.
 #[test]
 fn relay_raises_upstream_delivery_timeout_via_request_update() {
@@ -123,9 +123,9 @@ fn relay_raises_upstream_delivery_timeout_via_request_update() {
     let mut p = init_moq_pipe(config);
 
     // Relay subscribes upstream with its first (only) downstream
-    // subscriber's delivery_timeout: 1000ms.
+    // subscriber's object_delivery_timeout: 1000ms.
     let mut client = p.client();
-    let subscription = client.session.subscribe(&"n1--t1".parse().unwrap(), SubscribeOptions { delivery_timeout: Some(1_000), ..Default::default() }, &mut client.t).unwrap();
+    let subscription = client.session.subscribe(&"n1--t1".parse().unwrap(), SubscribeOptions { object_delivery_timeout: Some(1_000), ..Default::default() }, &mut client.t).unwrap();
     p.advance().unwrap();
     let publication = {
         let mut s = p.server();
@@ -146,7 +146,7 @@ fn relay_raises_upstream_delivery_timeout_via_request_update() {
     // relay's aggregate is now max(1000, 5000) = 5000, raised upstream via
     // REQUEST_UPDATE rather than a new SUBSCRIBE.
     let mut client = p.client();
-    client.session.request_update_delivery_timeout(&subscription, 5_000, &mut client.t).unwrap();
+    client.session.request_update_object_delivery_timeout(&subscription, 5_000, &mut client.t).unwrap();
     p.advance().unwrap();
 
     // The same 4-second-old object is now within the raised 5000ms timeout.

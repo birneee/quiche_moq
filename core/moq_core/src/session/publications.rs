@@ -43,7 +43,7 @@ pub struct OutgoingObject<'a> {
     /// (draft-19 §12.9), sent as a Prior Object ID Gap property.
     pub prior_object_id_gap: u64,
     pub properties: Option<&'a KeyValuePairs>,
-    /// When the object was received, checked against `delivery_timeout`
+    /// When the object was received, checked against `object_delivery_timeout`
     /// and `max_cache_duration`.
     pub received_at: Option<Timestamp>,
 }
@@ -206,7 +206,7 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
 
     /// Resets (abandons) every open stream for `(group_id, subgroup_id)` on
     /// `track_alias`, if any — e.g. it fell behind
-    /// `max_cache_duration`/`delivery_timeout`, or its source object was
+    /// `max_cache_duration`/`object_delivery_timeout`, or its source object was
     /// evicted from the app's own cache under pressure.
     pub fn reset_send_subgroup(&mut self, track_alias: TrackAlias, group_id: u64, subgroup_id: u64, code: ResetCode, t: &mut impl Transport) {
         let sg = SubgroupLocation { group_id, subgroup_id };
@@ -284,7 +284,7 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
         }
     }
 
-    pub fn subscription_delivery_timeout(&self, track_alias: TrackAlias) -> Option<Duration> {
+    pub fn subscription_object_delivery_timeout(&self, track_alias: TrackAlias) -> Option<Duration> {
         self.out_tracks.get(&track_alias)?.timeouts(DeliveryTimeouts::default()).object
     }
 

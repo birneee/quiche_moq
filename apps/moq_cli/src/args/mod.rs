@@ -118,13 +118,17 @@ pub struct Args {
     /// `&multi`: subscribe via every known candidate at once, merged into
     /// one track buffer (multipath).
     ///
-    /// Format: <namespace--track>[#priority=N&group_order=O&delivery_timeout=N&rendezvous_timeout=N&filter=F&passive&multi&race[=M]]
+    /// Format: <namespace--track>[#priority=N&group_order=O&object_delivery_timeout=N&subgroup_delivery_timeout=N&rendezvous_timeout=N&filter=F&passive&multi&race[=M]]
     /// Parameters:
     ///   priority=N          SUBSCRIBE subscriber_priority (0=highest,
     ///                       255=lowest, default 128)
     ///   group_order=O       which groups come first when several are ready:
     ///                       ascending or descending, default the publisher's
-    ///   delivery_timeout=N  SUBSCRIBE delivery_timeout, ms
+    ///   object_delivery_timeout=N  the subscriber's OBJECT_DELIVERY_TIMEOUT
+    ///                       (draft-19 §8, ms), the publisher's if smaller
+    ///   subgroup_delivery_timeout=N  the subscriber's SUBGROUP_DELIVERY_TIMEOUT
+    ///                       (draft-19 §8, ms, draft 18 on), the publisher's
+    ///                       if smaller
     ///   rendezvous_timeout=N  how long a relay may hold the SUBSCRIBE for a
     ///                       publisher, ms (draft 17 on)
     ///   filter=F            next-group-start (default) or largest-object
@@ -142,7 +146,7 @@ pub struct Args {
     ///
     /// Examples: --sub tos--video
     ///           --sub tos--video#priority=0
-    ///           --sub tos--video#priority=0&delivery_timeout=5000
+    ///           --sub tos--video#priority=0&object_delivery_timeout=5000
     ///           --sub tos--video#filter=largest-object
     ///           --sub tos--video#passive
     ///           --sub tos--video#multi
@@ -155,7 +159,7 @@ pub struct Args {
     /// Drain a concrete track's local object cache to a file, independent of
     /// whether it's also `--sub`scribed. Default (no `#file=`): write stdout.
     ///
-    /// Format: <namespace--track>[#file=FILE&format=F&delimiter=BYTE&max_jitter=MS&timestamps=T]
+    /// Format: <namespace--track>[#file=FILE&format=F&delimiter=BYTE&max_jitter=MS&timestamps=T&object_delivery_timeout=MS]
     /// format: auto (default: fmp4 if the first object has a LOC codec config, else lines), raw, fmp4, lines.
     /// max_jitter: wait up to MS for an object that may still arrive before the next one, by LOC
     /// timestamps or else arrival, not for what is known not to exist. Without, an object arriving
@@ -163,11 +167,15 @@ pub struct Args {
     /// timestamps (format=fmp4 only), the decode timestamps written, neither delays a write:
     ///   source (default): the source material's
     ///   immediate: when each sample is written, so a player plays it immediately
+    /// object_delivery_timeout: the output's OBJECT_DELIVERY_TIMEOUT, as a subscription's (draft-19 §8, ms,
+    /// 0 none), the publisher's applying if smaller: an object whose first byte arrived longer ago when
+    /// its turn comes isn't written, nor the rest of its subgroup, so a reader that falls behind catches
+    /// up. With fmp4 a player timing by the decode timestamps only catches up with timestamps=immediate.
     ///
     /// Examples: --out tos--video#file=/tmp/out.mp4
     ///           --out tos--video#max_jitter=200
-    ///           --out tos--video#format=fmp4&timestamps=immediate
-    #[arg(long = "out", value_name = "NS--TRACK[#file=FILE&format=F&delimiter=BYTE&max_jitter=MS&timestamps=T]")]
+    ///           --out tos--video#format=fmp4&timestamps=immediate&object_delivery_timeout=500
+    #[arg(long = "out", value_name = "NS--TRACK[#file=FILE&format=F&delimiter=BYTE&max_jitter=MS&timestamps=T&object_delivery_timeout=MS]")]
     pub out: Vec<OutArg>,
 
     #[command(flatten)]
@@ -473,6 +481,12 @@ impl Args {
         // TODO a draft before 8 negotiated without being pinned fails each object with Error::Unsupported instead
         if self.debug_timestamp && self.newest_version().is_some_and(|version| version.draft() < 8) {
             return Err("--debug-timestamp needs object properties, which drafts before 8 lack".into());
+        }
+        // TODO a draft before 18 negotiated without being pinned leaves the subscriber's out of SUBSCRIBE silently
+        let subgroup_timeout = self.subscribe.iter().any(|sub| sub.options.subgroup_delivery_timeout.is_some())
+            || self.publish.iter().any(|publish| publish.track_properties.get_varint(SUBGROUP_DELIVERY_TIMEOUT).is_some());
+        if subgroup_timeout && self.newest_version().is_some_and(|version| version.draft() < 18) {
+            return Err("subgroup_delivery_timeout needs draft 18 or later".into());
         }
         Ok(())
     }
@@ -834,7 +848,7 @@ impl FromStr for InArg {
     }
 }
 
-/// A subscribe argument: SUBSCRIBE options (`priority`, `delivery_timeout`,
+/// A subscribe argument: SUBSCRIBE options (`priority`, `object_delivery_timeout`,
 /// `filter`) for a track, populating its local object cache. Parsed from
 /// `<pattern>[#option=value&...]`, where `pattern` is a concrete
 /// `namespace--track`, a `namespace--*` namespace wildcard, or bare `*`
@@ -911,11 +925,13 @@ impl FromStr for SubArg {
                         v => return Err(format!("invalid group_order {v:?}: expected ascending or descending")),
                     });
                 }
-                "delivery_timeout" => {
-                    let v = require_value(key, value)?;
+                "object_delivery_timeout" => {
                     options_given = true;
-                    options.delivery_timeout = Some(v.parse::<u64>()
-                        .map_err(|_| format!("invalid delivery_timeout {v:?}: expected a non-negative integer"))?);
+                    options.object_delivery_timeout = Some(require_u64(key, value)?);
+                }
+                "subgroup_delivery_timeout" => {
+                    options_given = true;
+                    options.subgroup_delivery_timeout = Some(require_u64(key, value)?);
                 }
                 "rendezvous_timeout" => {
                     let v = require_value(key, value)?;
@@ -938,7 +954,7 @@ impl FromStr for SubArg {
                         Some(v) => return Err(format!("invalid race mode {v:?}: expected keep or switch (or no value)")),
                     };
                 }
-                _ => return Err(format!("unknown parameter `{key}` (expected: priority, group_order, delivery_timeout, rendezvous_timeout, filter, passive, multi, race[=keep|switch])")),
+                _ => return Err(format!("unknown parameter `{key}` (expected: priority, group_order, object_delivery_timeout, subgroup_delivery_timeout, rendezvous_timeout, filter, passive, multi, race[=keep|switch])")),
             }
         }
         if multi && race {
@@ -947,7 +963,7 @@ impl FromStr for SubArg {
         let track: TrackPattern = rest.parse()?;
         if track.is_wildcard() {
             if options_given || race {
-                return Err("wildcard patterns don't support #priority=/#group_order=/#delivery_timeout=/#rendezvous_timeout=/#filter=/#race".into());
+                return Err("wildcard patterns don't support #priority=/#group_order=/#object_delivery_timeout=/#subgroup_delivery_timeout=/#rendezvous_timeout=/#filter=/#race".into());
             }
             passive = true;
         }
@@ -974,6 +990,8 @@ pub struct OutArg {
     pub output_kind: OutputKind,
     /// `#max_jitter=MS`: how long an object waits for earlier ones that may still arrive, `None` not at all.
     pub max_jitter: Option<std::time::Duration>,
+    /// `#object_delivery_timeout=MS`: the output's OBJECT_DELIVERY_TIMEOUT, as a subscriber's.
+    pub object_delivery_timeout: Option<std::time::Duration>,
 }
 
 impl FromStr for OutArg {
@@ -986,6 +1004,7 @@ impl FromStr for OutArg {
         let mut delimiter = b'\n';
         let mut max_jitter = None;
         let mut timestamps = None;
+        let mut object_delivery_timeout = None;
         for (key, value) in params.iter() {
             match key {
                 "file" => file = Some(PathBuf::from(require_value(key, value)?)),
@@ -996,7 +1015,8 @@ impl FromStr for OutArg {
                 "format" => format = require_value(key, value)?,
                 "delimiter" => delimiter = parse_delimiter(require_value(key, value)?)?,
                 "timestamps" => timestamps = Some(require_value(key, value)?.parse::<OutputTimestamps>()?),
-                _ => return Err(format!("unknown parameter `{key}` (expected: file, format, delimiter, max_jitter, timestamps)")),
+                "object_delivery_timeout" => object_delivery_timeout = Some(std::time::Duration::from_millis(require_u64(key, value)?)),
+                _ => return Err(format!("unknown parameter `{key}` (expected: file, format, delimiter, max_jitter, timestamps, object_delivery_timeout)")),
             }
         }
         if timestamps.is_some() && format != "fmp4" {
@@ -1012,7 +1032,7 @@ impl FromStr for OutArg {
         if matches!(output_kind, OutputKind::Raw | OutputKind::FMp4 { .. }) && delimiter != b'\n' {
             return Err(format!("delimiter has no effect with format={format:?}"));
         }
-        Ok(Self { track: head.parse()?, file, output_kind, max_jitter })
+        Ok(Self { track: head.parse()?, file, output_kind, max_jitter, object_delivery_timeout })
     }
 }
 
@@ -1088,19 +1108,35 @@ mod tests {
     }
 
     #[test]
-    fn sub_arg_with_delivery_timeout() {
-        let arg: SubArg = "tos--video#delivery_timeout=5000".parse().unwrap();
+    fn sub_arg_with_subgroup_delivery_timeout() {
+        let arg: SubArg = "tos--video#subgroup_delivery_timeout=500".parse().unwrap();
+        assert_eq!(arg.options.subgroup_delivery_timeout, Some(500));
+        assert!("tos--*#subgroup_delivery_timeout=500".parse::<SubArg>().is_err());
+    }
+
+    #[test]
+    fn subgroup_delivery_timeout_refused_for_drafts_before_18() {
+        let args = |flags: &[&str]| Args::try_parse_from(["moq"].iter().chain(flags)).unwrap();
+        assert!(args(&["--sub", "tos--video#subgroup_delivery_timeout=500", "--setup-version", "17"]).validate().is_err());
+        assert!(args(&["--pub", "tos--video#subgroup_delivery_timeout=500", "--setup-version", "17"]).validate().is_err());
+        assert!(args(&["--sub", "tos--video#subgroup_delivery_timeout=500", "--setup-version", "18"]).validate().is_ok());
+        assert!(args(&["--sub", "tos--video#subgroup_delivery_timeout=500"]).validate().is_ok());
+    }
+
+    #[test]
+    fn sub_arg_with_object_delivery_timeout() {
+        let arg: SubArg = "tos--video#object_delivery_timeout=5000".parse().unwrap();
         assert_eq!(arg.track.as_exact().unwrap().to_string(), "tos--video");
-        assert_eq!(arg.options.delivery_timeout, Some(5000));
+        assert_eq!(arg.options.object_delivery_timeout, Some(5000));
         assert_eq!(arg.options.priority, moq_wire::DEFAULT_SUBSCRIBER_PRIORITY);
     }
 
     #[test]
     fn sub_arg_with_priority_and_delivery_timeout() {
-        let arg: SubArg = "tos--video#priority=10&delivery_timeout=5000".parse().unwrap();
+        let arg: SubArg = "tos--video#priority=10&object_delivery_timeout=5000".parse().unwrap();
         assert_eq!(arg.track.as_exact().unwrap().to_string(), "tos--video");
         assert_eq!(arg.options.priority, 10);
-        assert_eq!(arg.options.delivery_timeout, Some(5000));
+        assert_eq!(arg.options.object_delivery_timeout, Some(5000));
     }
 
     #[test]
@@ -1228,6 +1264,15 @@ mod tests {
         assert!("tos--video#timestamps=immediate".parse::<OutArg>().is_err());
         assert!("tos--video#format=fmp4&timestamps=smoothed".parse::<OutArg>().is_err());
         assert!("tos--video#format=lines&timestamps=source".parse::<OutArg>().is_err());
+    }
+
+    #[test]
+    fn out_arg_object_delivery_timeout() {
+        assert_eq!("tos--video".parse::<OutArg>().unwrap().object_delivery_timeout, None);
+        let arg: OutArg = "tos--video#object_delivery_timeout=500".parse().unwrap();
+        assert_eq!(arg.object_delivery_timeout, Some(std::time::Duration::from_millis(500)));
+        assert!("tos--video#object_delivery_timeout".parse::<OutArg>().is_err());
+        assert!("tos--video#object_delivery_timeout=soon".parse::<OutArg>().is_err());
     }
 
     #[test]

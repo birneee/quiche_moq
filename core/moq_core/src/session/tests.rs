@@ -530,7 +530,7 @@ fn timeout_covers_object_sent_after_sweep() {
     let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_mock_pipe(config);
     let subscription = p.client
-        .subscribe(&"n1--t1".parse().unwrap(), SubscribeOptions { delivery_timeout: Some(10_000), ..Default::default() }, &mut p.client_t)
+        .subscribe(&"n1--t1".parse().unwrap(), SubscribeOptions { object_delivery_timeout: Some(10_000), ..Default::default() }, &mut p.client_t)
         .unwrap();
     let request_id = subscription.request_id();
     p.advance();
@@ -689,7 +689,7 @@ fn delivery_timeout_spares_idle_stream() {
     let config = Config::pinned(MOQ_VERSION_DRAFT_16);
     let mut p = init_mock_pipe(config);
     let subscription = p.client
-        .subscribe(&"n1--t1".parse().unwrap(), SubscribeOptions { delivery_timeout: Some(10), ..Default::default() }, &mut p.client_t)
+        .subscribe(&"n1--t1".parse().unwrap(), SubscribeOptions { object_delivery_timeout: Some(10), ..Default::default() }, &mut p.client_t)
         .unwrap();
     let request_id = subscription.request_id();
     p.advance();
@@ -743,14 +743,14 @@ fn the_publishers_delivery_timeout_is_a_track_property() {
     let unknown = KeyValuePair::Varint(moq_wire::VarintKey::new(0x1F3C), 7);
     for (subscribers, publishers, expected) in [(None, Some(20), Some(20)), (Some(50), Some(20), Some(20)), (Some(10), Some(20), Some(10)), (Some(0), Some(20), Some(20)), (Some(10), Some(0), Some(10)), (None, None, None)] {
         let mut p = init_mock_pipe(Config::pinned(MOQ_VERSION_DRAFT_16));
-        let options = SubscribeOptions { delivery_timeout: subscribers, ..Default::default() };
+        let options = SubscribeOptions { object_delivery_timeout: subscribers, ..Default::default() };
         let subscription = p.client.subscribe(&"n1--t1".parse().unwrap(), options, &mut p.client_t).unwrap();
         p.advance();
         let request = next_subscribe(&mut p.server);
         let track_properties: KeyValuePairs = publishers.map(|ms| KeyValuePair::Varint(OBJECT_DELIVERY_TIMEOUT, ms)).into_iter().chain([unknown.clone()]).collect();
         let ok = SubscribeOk { largest_location: None, track_properties: track_properties.clone() };
         let publication = p.server.accept_request(request, ok, &mut p.server_t).unwrap();
-        assert_eq!(p.server.subscription_delivery_timeout(publication.track_alias()), expected.map(Duration::from_millis), "{subscribers:?} and {publishers:?}");
+        assert_eq!(p.server.subscription_object_delivery_timeout(publication.track_alias()), expected.map(Duration::from_millis), "{subscribers:?} and {publishers:?}");
         p.advance();
         let (_, message) = subscribe_response(&mut p.client, subscription.request_id()).unwrap().unwrap();
         assert_eq!(message.track_properties(), &track_properties);
@@ -890,7 +890,7 @@ fn recv_new_obj_hdr_not_blocked_by_open_stream() {
 
 /// `code` is the whole point of `cancel_send_obj`'s parameter — a caller
 /// uses it to tell the peer *why* the object was abandoned
-/// (delivery_timeout vs. Forward=0 cancellation, see
+/// (object_delivery_timeout vs. Forward=0 cancellation, see
 /// `RESET_STREAM_CODE_*`). Checks both ends:
 /// - the subscriber's own read API (`recv_obj_pld`) sees the abandoned
 ///   object as done, the same as a clean Fin — this codebase deliberately
@@ -1774,7 +1774,7 @@ fn subscribe_update_refuses_what_its_draft_lacks() {
 #[case::draft_16_delivery_timeout(MOQ_VERSION_DRAFT_16, Some(10), None, true)]
 fn fin_unacked_subgroup_expires(#[case] version: Version, #[case] object: Option<u64>, #[case] subgroup: Option<u64>, #[case] reset: bool) {
     let mut p = init_mock_pipe(Config { version_negotiation: VersionNegotiation::only(version), ..Config::default() });
-    let options = SubscribeOptions { delivery_timeout: object, subgroup_delivery_timeout: subgroup, ..Default::default() };
+    let options = SubscribeOptions { object_delivery_timeout: object, subgroup_delivery_timeout: subgroup, ..Default::default() };
     let subscription = p.client.subscribe(&"n1--t1".parse().unwrap(), options, &mut p.client_t).unwrap();
     p.advance();
     let request = next_subscribe(&mut p.server);
@@ -2032,7 +2032,7 @@ fn publish_takes_the_subscription_defaults_of_subscribe_tracks() {
     let mut p = init_mock_pipe(Config { version_negotiation: VersionNegotiation::only(moq_wire::MOQ_VERSION_DRAFT_19), ..Config::default() });
     let defaults = SubscriptionDefaults { object_delivery_timeout: Some(300), ..SubscriptionDefaults::default() };
     let publication = p.server.publish_track("n1--t1".parse().unwrap(), KeyValuePairs::new(), PublishOptions { defaults, ..PublishOptions::default() }, &mut p.server_t).unwrap();
-    assert_eq!(p.server.subscription_delivery_timeout(publication.track_alias()), Some(Duration::from_millis(300)));
+    assert_eq!(p.server.subscription_object_delivery_timeout(publication.track_alias()), Some(Duration::from_millis(300)));
 }
 
 /// Our SUBSCRIBE_TRACKS, by SUBSCRIBE_NAMESPACE for PUBLISH in drafts 16 and 17, carries its Forward State; the

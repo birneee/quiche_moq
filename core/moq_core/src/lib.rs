@@ -34,6 +34,7 @@ pub use request::{DropQueue, Dropped, FetchOk, IncomingRequest, LocalDropQueue, 
 #[cfg(feature = "std")]
 pub use request::SharedDropQueue;
 pub use time::Timestamp;
+pub use out_track::DeliveryTimeouts;
 pub use session::{Event, FetchOptions, MoqTransportSession, RequestFailure, OutgoingDatagram, OutgoingObject, PublishOptions, RecvObjHdr, SessionStats, SubscribeOptions};
 pub use moq_wire::LocationFilter;
 pub use transport::{StreamError, StreamIds, Transport};

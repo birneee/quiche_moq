@@ -830,3 +830,58 @@ fn publisher_finishes_subscriber_drains_and_exits() {
     pub_thread.join().unwrap();
     unsafe { libc::close(pub_r) };
 }
+
+/// Each `--out` times objects out like a subscription with its own OBJECT_DELIVERY_TIMEOUT. Of a subscriber's three
+/// outputs one keeps up; of the two whose readers fall behind, past the shorter timeout, the one with it skips what
+/// waited too long, the other still writes everything.
+#[test]
+fn each_output_has_its_own_object_delivery_timeout() {
+    // each line its own group, together far more than a FIFO's buffer of 64 KiB, within the default cache
+    let lines: Vec<Vec<u8>> = (0..12u8).map(|line| vec![b'a' + line; 16 * 1024]).collect();
+    let input: Vec<u8> = lines.iter().flat_map(|line| line.iter().copied().chain([b'\n'])).collect();
+    let port = free_udp_port();
+    let (pub_r, pub_w) = make_pipe();
+    let track: NamespaceTrackname = "integration--timeouts".parse().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (keeps_up, short, long) = (dir.path().join("keeps_up"), dir.path().join("short"), dir.path().join("long"));
+    fifo(&short);
+    fifo(&long);
+    let out = |file: &Path, timeout: Option<u64>| OutArg {
+        object_delivery_timeout: timeout.map(Duration::from_millis),
+        ..out_arg(&track, file.to_path_buf())
+    };
+
+    let pub_args = Args {
+        listen: Some(port.into()),
+        publish: vec![pub_passive_arg(&track), announce_ns(&track)],
+        r#in: vec![in_arg(pub_r, &track, b'\n')],
+        ..Default::default()
+    };
+    let sub_args = Args {
+        connect: vec![format!("https://127.0.0.1:{port}").parse().unwrap()],
+        subscribe: vec![sub_arg(&track)],
+        out: vec![out(&keeps_up, None), out(&short, Some(200)), out(&long, Some(60_000))],
+        ..Default::default()
+    };
+    let (pub_thread, pub_stop) = node::run_stoppable(pub_args);
+    let (sub_thread, sub_stop) = node::run_stoppable(sub_args);
+    sub_stop.wait_subscribed(&track);
+    write_and_close(pub_w, &input);
+
+    // everything arrived, then the objects the two FIFOs couldn't take yet wait longer than the short timeout
+    assert_eq!(wait_for_file_len(&keeps_up, input.len(), Duration::from_secs(5)), input);
+    std::thread::sleep(Duration::from_millis(400));
+    let (short_out, long_out) = (read_fifo(&short, Duration::from_millis(500)), read_fifo(&long, Duration::from_millis(500)));
+
+    drop(sub_stop);
+    sub_thread.join().unwrap();
+    drop(pub_stop);
+    pub_thread.join().unwrap();
+    unsafe { libc::close(pub_r) };
+
+    assert_eq!(long_out.len(), input.len(), "the long timeout writes everything");
+    assert_eq!(long_out, input);
+    let written: Vec<&[u8]> = short_out.split_inclusive(|&byte| byte == b'\n').collect();
+    assert!(written.len() < lines.len(), "the short timeout skips lines: {} of {} written", written.len(), lines.len());
+    assert!(input.starts_with(&short_out), "what the FIFO took before the timeout, whole lines in order");
+}

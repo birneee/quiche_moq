@@ -258,7 +258,7 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
         // routes its PUBLISH_DONE
         self.active_subscriptions.insert(cm.request_id, cm.track_alias);
         let filter = ok.filter.resolved(cm.largest_location, self.effective_version());
-        let options = SubscribeOptions { priority: ok.subscriber_priority, group_order: None, delivery_timeout: ok.object_delivery_timeout, subgroup_delivery_timeout: ok.subgroup_delivery_timeout, filter, forward: ok.forward, rendezvous_timeout: None };
+        let options = SubscribeOptions { priority: ok.subscriber_priority, group_order: None, object_delivery_timeout: ok.object_delivery_timeout, subgroup_delivery_timeout: ok.subgroup_delivery_timeout, filter, forward: ok.forward, rendezvous_timeout: None };
         self.subscription_options.insert(cm.request_id, options);
         Subscription { obligation: self.obligation(DroppedKind::Subscription, cm.request_id) }
     }

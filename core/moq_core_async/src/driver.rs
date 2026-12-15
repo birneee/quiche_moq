@@ -199,7 +199,7 @@ impl<Q: DropQueue> MoqSession<Q> {
 
     async fn subscribe_filling(&self, into: &Track, track: &str, mut options: SubscribeOptions, jitter: Option<&JitterBuffer>, joining: Option<u64>) -> Result<MoqTrack<Q>, Error> {
         if let Some(jitter) = jitter {
-            options.delivery_timeout.get_or_insert(jitter.max_delay().as_millis() as u64);
+            options.object_delivery_timeout.get_or_insert(jitter.max_delay().as_millis() as u64);
         }
         let track: NamespaceTrackname = track.parse().map_err(|e| Error::Session(moq_core::Error::InvalidNamespaceTrackname(e)))?;
         let objects = into.objects().buffered(jitter.cloned());
@@ -289,7 +289,7 @@ impl<Q: DropQueue> SubscribeRequest<Q> {
     }
 
     /// How old an object may get before the subscriber skips it, e.g. the `max_delay` of its jitter buffer.
-    pub fn delivery_timeout(&self) -> Option<Duration> {
+    pub fn object_delivery_timeout(&self) -> Option<Duration> {
         self.message().object_delivery_timeout.map(Duration::from_millis)
     }
 
@@ -816,7 +816,7 @@ impl<T: AsyncTransport> Driver<T> {
             }
             // without a delivery timeout, its own or the publisher's, it is to get every object
             // (draft-ietf-moq-transport-19 §8)
-            let lossless = session.subscription_delivery_timeout(alias).is_none();
+            let lossless = session.subscription_object_delivery_timeout(alias).is_none();
             if lossless && serving.missed() > 0 {
                 done.push((alias, PublishDoneStatus::TooFarBehind));
             } else if serving.range_delivered(&state.cache) {
@@ -1150,7 +1150,7 @@ mod tests {
         pool.run_until(async {
             let (track, publication) = futures::future::join(client.subscribe_buffered("namespace--track", &jitter), async {
                 let request = requests.next().await.unwrap();
-                assert_eq!(request.delivery_timeout(), Some(jitter.max_delay()));
+                assert_eq!(request.object_delivery_timeout(), Some(jitter.max_delay()));
                 request.accept().await
             })
             .await;
@@ -1193,7 +1193,7 @@ mod tests {
         let mut pool = LocalPool::new();
         let ((client, _), (_server, mut requests), _) = connected(&mut pool);
         pool.run_until(async {
-            let options = SubscribeOptions { delivery_timeout: Some(10), ..Default::default() };
+            let options = SubscribeOptions { object_delivery_timeout: Some(10), ..Default::default() };
             let (track, publication) = futures::future::join(client.subscribe_with("namespace--track", options, None), async { requests.next().await.unwrap().accept().await }).await;
             let (mut track, mut publication) = (track.unwrap(), publication.unwrap());
 
@@ -1396,9 +1396,9 @@ mod tests {
     }
 
     /// A subscriber to `track` from its start, with a delivery timeout or without.
-    fn subscribed_to(pool: &mut LocalPool, client: &Session, requests: &mut Requests, track: &Track, delivery_timeout: Option<u64>) -> MoqTrack {
+    fn subscribed_to(pool: &mut LocalPool, client: &Session, requests: &mut Requests, track: &Track, object_delivery_timeout: Option<u64>) -> MoqTrack {
         pool.run_until(async {
-            let options = SubscribeOptions { filter: LocationFilter::AbsoluteStart { start: Location { group: 0, object: 0 } }, delivery_timeout, ..Default::default() };
+            let options = SubscribeOptions { filter: LocationFilter::AbsoluteStart { start: Location { group: 0, object: 0 } }, object_delivery_timeout, ..Default::default() };
             let (subscribed, accepted) = futures::future::join(client.subscribe_with("namespace--track", options, None), async { requests.next().await.unwrap().accept_track(track).await }).await;
             accepted.unwrap();
             subscribed.unwrap()
@@ -1409,12 +1409,12 @@ mod tests {
     /// told that it did not, with one it goes on.
     #[test]
     fn a_subscriber_too_slow_for_the_track_is_ended_unless_it_has_a_delivery_timeout() {
-        for (delivery_timeout, ended) in [(None, true), (Some(10_000), false)] {
+        for (object_delivery_timeout, ended) in [(None, true), (Some(10_000), false)] {
             let mut pool = LocalPool::new();
             let ((client, _), (_server, mut requests), network) = connected(&mut pool);
             let track = Track::with_limits(2, 64, 64);
             let mut publication = track.publish();
-            let mut subscribed = subscribed_to(&mut pool, &client, &mut requests, &track, delivery_timeout);
+            let mut subscribed = subscribed_to(&mut pool, &client, &mut requests, &track, object_delivery_timeout);
             pool.run_until(async {
                 // the first object's stream stalls mid-object, the next ones evict it
                 network.stall_next_stream.set(true);

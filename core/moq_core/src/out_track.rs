@@ -14,20 +14,20 @@ use crate::transport::object_urgency;
 /// An OBJECT_DELIVERY_TIMEOUT and a SUBGROUP_DELIVERY_TIMEOUT: the subscriber's, Message Parameters, or the
 /// publisher's, Track Properties. Zero is no timeout (draft-ietf-moq-transport-19 §8).
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct DeliveryTimeouts {
-    pub(crate) object: Option<Duration>,
-    pub(crate) subgroup: Option<Duration>,
+pub struct DeliveryTimeouts {
+    pub object: Option<Duration>,
+    pub subgroup: Option<Duration>,
 }
 
 impl DeliveryTimeouts {
     /// From the milliseconds of the messages.
-    pub(crate) fn from_millis(object: Option<u64>, subgroup: Option<u64>) -> Self {
+    pub fn from_millis(object: Option<u64>, subgroup: Option<u64>) -> Self {
         Self { object: object.map(Duration::from_millis), subgroup: subgroup.map(Duration::from_millis) }
     }
 
     /// The publisher's: Track Properties, or the Object Properties of a subgroup's first object, which override
     /// the track's for that subgroup.
-    pub(crate) fn of_properties(properties: &KeyValuePairs) -> Self {
+    pub fn of_properties(properties: &KeyValuePairs) -> Self {
         Self::from_millis(properties.get_varint(OBJECT_DELIVERY_TIMEOUT), properties.get_varint(SUBGROUP_DELIVERY_TIMEOUT))
     }
 
@@ -37,9 +37,15 @@ impl DeliveryTimeouts {
     }
 
     /// Of each timeout the smaller of the two that are set.
-    fn shorter(self, other: Self) -> Self {
+    pub fn shorter(self, other: Self) -> Self {
         let shorter = |a: Option<Duration>, b: Option<Duration>| [a, b].into_iter().flatten().filter(|timeout| !timeout.is_zero()).min();
         Self { object: shorter(self.object, other.object), subgroup: shorter(self.subgroup, other.subgroup) }
+    }
+
+    /// How long after its first byte arrived an object may still be passed on: a datagram by the smaller of both
+    /// timeouts (draft-ietf-moq-transport-19 §8).
+    pub fn object_expiry(self, datagram: bool) -> Option<Duration> {
+        if datagram { [self.object, self.subgroup].into_iter().flatten().min() } else { self.object }
     }
 }
 

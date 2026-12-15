@@ -94,7 +94,7 @@ pub(super) fn forward_local_alias(
     }
     let progress = als.state.forward(cache, moq.session, &mut moq.t, als.alias);
     // without a delivery timeout it is to get every object (draft-ietf-moq-transport-19 §8)
-    if als.publish_done.is_none() && als.state.missed() > 0 && moq.session.subscription_delivery_timeout(als.alias).is_none() {
+    if als.publish_done.is_none() && als.state.missed() > 0 && moq.session.subscription_object_delivery_timeout(als.alias).is_none() {
         als.publish_done = Some(PublishDoneStatus::TooFarBehind);
     }
     if als.publish_done.is_none() && als.state.range_delivered(cache) {

@@ -14,7 +14,7 @@ pub enum Error {
     ExceededPayload,
     /// Insufficient MAX_REQUEST_ID quota from peer, or MAX_REQUEST_UPDATES on the request's stream.
     RequestBlocked,
-    /// Object is older than the subscriber's delivery_timeout or max_cache_duration; not sent.
+    /// Object is older than the subscriber's object_delivery_timeout or max_cache_duration; not sent.
     ObjectExpired,
     /// Object doesn't pass the subscriber's Range Filters (draft-ietf-moq-transport-19 §5.1.3); not sent.
     ObjectFiltered,

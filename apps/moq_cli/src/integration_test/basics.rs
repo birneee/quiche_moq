@@ -41,7 +41,7 @@ fn integration_pub_sub_roundtrip(
         connect: vec![format!("https://127.0.0.1:{port}").parse().unwrap()],
         setup_version: Some(version),
         subscribe: vec![sub_arg(&track)],
-        out: vec![OutArg { track: track.clone(), file: Some(out_path.clone()), output_kind: crate::file_output::OutputKind::lines(separator), max_jitter: None }],
+        out: vec![OutArg { output_kind: crate::file_output::OutputKind::lines(separator), ..out_arg(&track, out_path.clone()) }],
         no_offload,
         ..Default::default()
     };
