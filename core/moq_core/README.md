@@ -46,21 +46,14 @@ The goal: using `moq_core` can hardly be done wrong, while implementations stay 
 
 ### Obligations are linear types
 
-Whatever must be resolved exactly once is a value the caller owns, not an id it has to remember.
+Whatever the caller must resolve exactly once is a value it owns, not an id it has to remember. E.g. `subscribe`
+returns a `Subscription`, which `unsubscribe` takes by move.
 
-| Value | Created by | Resolved by | If dropped |
-|-------|-----------|-------------|------------|
-| `Request<K>` | incoming SUBSCRIBE, PUBLISH, PUBLISH_NAMESPACE, REQUEST_UPDATE | `accept_request` or `reject_request` | rejected |
-| `Subscription` | `subscribe`, accepting a `Request<Publish>` | `unsubscribe` | unsubscribed |
-| `Publication` | accepting a `Request<Subscribe>`, `publish_track` | `publish_done` | PUBLISH_DONE with an error status, open subgroups reset |
-| `Announcement` | `publish_namespace` | `publish_namespace_done` | PUBLISH_NAMESPACE_DONE |
-
-- Resolving takes the value by move, so nothing is answered or ended twice.
-- These values are neither `Clone` nor `Copy`, and can only be created by the session.
-- Rust has no linear types yet, only affine ones: a value can still be dropped. A drop therefore resolves the obligation with the protocol's own error or cancel message on the next `handle()`, so the peer always gets an answer and no state leaks.
-- Racing with the peer is not a bug: answering a request the peer withdrew returns `Error::RequestCancelled`, ending what the peer already ended does nothing.
-- Passing a value to a session that did not create it is a bug and panics.
-- Objects and subgroups are not linear. They are the hot path and are keyed by location; ending their `Publication` or `Subscription` cleans them up.
+- Neither `Clone` nor `Copy`, created only by the session, `#[must_use]`: nothing is resolved twice or forgotten.
+- Rust's types are affine, not linear: a value can still be dropped. A drop resolves it with the protocol's own error
+  or cancel message on the next `handle()`, so the peer always gets an answer and no state leaks.
+- Objects and subgroups are not linear: they are the hot path, ending their `Publication` or `Subscription` cleans
+  them up.
 
 ### Atomics only when necessary
 
