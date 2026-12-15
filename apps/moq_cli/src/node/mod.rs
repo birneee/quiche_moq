@@ -61,9 +61,9 @@ pub use setup::{run_stoppable, StopHandle};
 
 type Runner = runner::Runner<ConnAppData, AppData, i32>;
 
-fn bind_socket(addr: impl std::net::ToSocketAddrs, offload: bool) -> std::io::Result<Socket> {
-    let disable_offload = !offload;
-    Socket::bind_with_options(addr, disable_offload, false, disable_offload)
+fn bind_socket(addr: impl std::net::ToSocketAddrs, no_offload: bool) -> std::io::Result<Socket> {
+    let (disable_gro, disable_pacing, disable_gso) = (no_offload, false, no_offload);
+    Socket::bind_with_options(addr, disable_gro, disable_pacing, disable_gso)
 }
 
 /// Sentinel external-event value for the SIGINT/SIGTERM signal source.
@@ -190,7 +190,8 @@ struct AppData {
     qlog_dir: Option<std::path::PathBuf>,
     /// `--qlog-level`: gates quiche's own `quic:*` events (see `setup_qlog`).
     qlog_level: crate::QlogLevelArg,
-    offload: bool,
+    /// `--no-offload`: for the sockets bound later, see `bind_socket`.
+    no_offload: bool,
     /// `--reconnect`: args and local address to re-dial upstreams with.
     reconnect: Option<(Args, std::net::SocketAddr)>,
     /// `--reconnect`: upstream URLs to re-dial, and when.

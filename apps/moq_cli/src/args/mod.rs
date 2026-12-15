@@ -177,9 +177,9 @@ pub struct Args {
     #[arg(long, default_value_t = 30_000)]
     pub timeout: u64,
 
-    /// Use UDP segmentation (GSO) and receive (GRO) offload when supported.
-    #[arg(long, action = clap::ArgAction::Set, default_value_t = true)]
-    pub offload: bool,
+    /// Disables UDP segmentation (GSO) and receive (GRO) offload, on by default where the system supports it.
+    #[arg(long, default_value_t = false)]
+    pub no_offload: bool,
 
     /// Drop packets of accepted connections from a new 4-tuple (no migration,
     /// no NAT rebinding).

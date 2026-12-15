@@ -3,16 +3,18 @@
 use super::*;
 
 /// End-to-end: publisher announces a namespace and streams delimited objects
-/// from a pipe; subscriber connects and writes them to a temp file. Run twice
-/// — default `\n` framing, and a non-default `,` separator — since the `--in`/`--out`
+/// from a pipe; subscriber connects and writes them to a temp file. Run with
+/// default `\n` framing and a non-default `,` separator, since the `--in`/`--out`
 /// delimiter must control framing identically on both the publisher's input and
-/// the subscriber's output writing.
+/// the subscriber's output writing, and without UDP offload on either side.
 #[rstest]
-#[case(b'\n', TEST_LINES)]
-#[case(b',', b"hello,world,moq,")]
+#[case::newline(b'\n', TEST_LINES, false)]
+#[case::comma(b',', b"hello,world,moq,", false)]
+#[case::no_offload(b'\n', TEST_LINES, true)]
 fn integration_pub_sub_roundtrip(
     #[case] separator: u8,
     #[case] test_data: &[u8],
+    #[case] no_offload: bool,
     // Every draft this codebase implements wire/session support for, including
     // draft-17/18's uni-pair control stream + per-request bidi streams — this is
     // the one integration test that exercises that machinery over real QUIC,
@@ -32,6 +34,7 @@ fn integration_pub_sub_roundtrip(
         setup_version: Some(version),
         publish: vec![pub_passive_arg(&track), announce_ns(&track)],
         r#in: vec![in_arg(pub_r, &track, separator)],
+        no_offload,
         ..Default::default()
     };
     let sub_args = Args {
@@ -39,6 +42,7 @@ fn integration_pub_sub_roundtrip(
         setup_version: Some(version),
         subscribe: vec![sub_arg(&track)],
         out: vec![OutArg { track: track.clone(), file: Some(out_path.clone()), output_kind: crate::file_output::OutputKind::lines(separator), max_jitter: None }],
+        no_offload,
         ..Default::default()
     };
 
