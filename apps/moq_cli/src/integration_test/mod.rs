@@ -68,6 +68,21 @@ fn wait_for_file_len(path: &Path, expected_len: usize, timeout: Duration) -> Vec
     }
 }
 
+/// The fMP4 written to `path` once it has `count` samples, else after `timeout`: its demuxer, for the track, and the
+/// samples. A file's size can't tell, the container grows with every sample.
+fn wait_for_fmp4_samples(path: &Path, count: usize, timeout: Duration) -> (crate::fmp4_demux::FMp4Demuxer, Vec<crate::fmp4_demux::Sample>) {
+    let start = std::time::Instant::now();
+    loop {
+        let mut demux = crate::fmp4_demux::FMp4Demuxer::new();
+        demux.push(&std::fs::read(path).unwrap_or_default());
+        let samples: Vec<_> = std::iter::from_fn(|| demux.next_sample()).collect();
+        if samples.len() >= count || start.elapsed() >= timeout {
+            return (demux, samples);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// A FIFO at `path`, its reader to be opened later: until then a writer fills its buffer and blocks.
 fn fifo(path: &Path) {
     use std::os::unix::ffi::OsStrExt;

@@ -37,20 +37,7 @@ fn fmp4_roundtrip_valid_output() {
     }
     unsafe { libc::close(pub_w) };
 
-    let parse = |data: &[u8]| {
-        let mut demux = crate::fmp4_demux::FMp4Demuxer::new();
-        demux.push(data);
-        let received: Vec<_> = std::iter::from_fn(|| demux.next_sample()).collect();
-        (demux, received)
-    };
-    let start = std::time::Instant::now();
-    let (demux, received) = loop {
-        let (demux, received) = parse(&std::fs::read(&out_path).unwrap_or_default());
-        if received.len() >= samples.len() || start.elapsed() > Duration::from_secs(5) {
-            break (demux, received);
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    let (demux, received) = wait_for_fmp4_samples(&out_path, samples.len(), Duration::from_secs(5));
 
     drop(sub_stop);
     sub_thread.join().unwrap();
@@ -289,6 +276,8 @@ fn sub_default_no_automatic_failover_after_source_disconnect() {
     let (pub_b_thread, pub_b_stop) = node::run_stoppable(pub_args_b);
     let (sub_thread, sub_stop) = node::run_stoppable(sub_args);
     sub_stop.wait_subscribed(&track);
+    // the other candidate known before the chosen one goes, else it would be new then
+    sub_stop.wait_announcers(track.namespace(), 2);
 
     write_only(pub_w_a, b"from-a\n");
     write_only(pub_w_b, b"from-b\n");

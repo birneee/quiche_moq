@@ -208,8 +208,8 @@ pub(crate) struct NodeStatus {
     pub(crate) subscribed: HashSet<NamespaceTrackname>,
     /// MoQ sessions past their setup.
     pub(crate) sessions: usize,
-    /// Namespaces peers announced to this node.
-    pub(crate) namespaces: HashSet<Namespace>,
+    /// Namespaces peers announced to this node, by how many peers.
+    pub(crate) namespaces: HashMap<Namespace, usize>,
 }
 
 #[cfg(test)]
@@ -220,7 +220,7 @@ fn publish_status(r: &mut Runner) {
         .filter(|(_, track)| track.subscriptions.iter().any(|s| s.track_alias.is_some()))
         .map(|(nt, _)| nt.clone())
         .collect();
-    *ad.status.lock().unwrap() = NodeStatus { subscribed, sessions, namespaces: ad.namespaces.keys().cloned().collect() };
+    *ad.status.lock().unwrap() = NodeStatus { subscribed, sessions, namespaces: ad.namespaces.iter().map(|(ns, announcers)| (ns.clone(), announcers.len())).collect() };
 }
 
 impl AppData {

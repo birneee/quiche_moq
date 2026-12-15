@@ -79,20 +79,20 @@ fn push_sample_groups_do_not_leak_streams() {
     let (pub_r, pub_w) = make_pipe();
     let out_file = tempfile::NamedTempFile::new().unwrap();
     let out_path = out_file.path().to_path_buf();
-    let qlog_dir = tempfile::tempdir().unwrap();
     let track: NamespaceTrackname = "integration--stream-leak".parse().unwrap();
 
     let pub_args = Args {
         listen: Some(port.into()),
         publish: vec![pub_passive_arg(&track), announce_ns(&track)],
         r#in: vec![in_arg(pub_r, &track, b'\n')],
+        // every Group fits: a stall drops none, what is missing is stuck
+        cache: crate::args::CacheArgs { depth: 2 * NUM_GROUPS, ..Args::default().cache },
         ..Default::default()
     };
     let sub_args = Args {
         connect: vec![format!("https://127.0.0.1:{port}").parse().unwrap()],
         subscribe: vec![sub_arg(&track)],
         out: vec![out_arg(&track, out_path.clone())],
-        qlog_dir: Some(qlog_dir.path().to_path_buf()),
         ..Default::default()
     };
 
@@ -112,10 +112,7 @@ fn push_sample_groups_do_not_leak_streams() {
     }
     unsafe { libc::close(pub_w) };
 
-    // Wait for delivery via the output file rather than qlog — qlog events
-    // may sit unflushed until shutdown, so only inspect qlog after that.
-    let expected_len: usize = (0..NUM_GROUPS).map(|i| format!("frame{i}").len()).sum();
-    wait_for_file_len(&out_path, expected_len, Duration::from_secs(15));
+    let (_, samples) = wait_for_fmp4_samples(&out_path, NUM_GROUPS, Duration::from_secs(15));
 
     drop(sub_stop);
     sub_thread.join().unwrap();
@@ -123,11 +120,7 @@ fn push_sample_groups_do_not_leak_streams() {
     pub_thread.join().unwrap();
     unsafe { libc::close(pub_r) };
 
-    let received_groups: std::collections::HashSet<u64> = qlog_events(qlog_dir.path())
-        .iter()
-        .filter(|v| v.get("name").and_then(|n| n.as_str()) == Some("moqt:subgroup_object_parsed"))
-        .filter_map(|v| v.get("data").and_then(|d| d.get("group_id")).and_then(|g| g.as_u64()))
-        .collect();
-    let missing: Vec<u64> = (0..NUM_GROUPS as u64).filter(|g| !received_groups.contains(g)).collect();
-    assert_eq!(received_groups.len(), NUM_GROUPS, "only {}/{NUM_GROUPS} Groups delivered, missing: {missing:?}", received_groups.len());
+    let received: Vec<String> = samples.into_iter().map(|sample| String::from_utf8(sample.data).unwrap()).collect();
+    let expected: Vec<String> = (0..NUM_GROUPS).map(|i| format!("frame{i}")).collect();
+    assert_eq!(received, expected, "every Group delivered");
 }

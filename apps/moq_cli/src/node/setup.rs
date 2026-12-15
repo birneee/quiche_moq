@@ -440,12 +440,12 @@ impl StopHandle {
 
     /// Whether the node accepted `namespace` from a peer.
     pub fn has_namespace(&self, namespace: &Namespace) -> bool {
-        self.status.lock().unwrap().namespaces.contains(namespace)
+        self.status.lock().unwrap().namespaces.contains_key(namespace)
     }
 
-    /// Waits until a peer announced `namespace` to the node.
-    pub fn wait_namespace(&self, namespace: &Namespace) {
-        self.wait(format_args!("namespace {namespace}"), |status| status.namespaces.contains(namespace));
+    /// Waits until `peers` peers announced `namespace` to the node.
+    pub fn wait_announcers(&self, namespace: &Namespace, peers: usize) {
+        self.wait(format_args!("{peers} announcers of {namespace}"), |status| status.namespaces.get(namespace).is_some_and(|&n| n >= peers));
     }
 }
 

@@ -46,7 +46,7 @@ fn relay_forwards_publisher_to_subscriber() {
     // the subscriber's SUBSCRIBE arrives: the relay rejects outright (no
     // retry) a SUBSCRIBE for a namespace it doesn't know about yet.
     let (pub_thread, pub_stop) = node::run_stoppable(pub_args);
-    relay_stop.wait_namespace(track.namespace());
+    relay_stop.wait_announcers(track.namespace(), 1);
     let (sub_thread, sub_stop) = node::run_stoppable(sub_args);
     sub_stop.wait_subscribed(&track);
 
@@ -99,7 +99,7 @@ fn relay_forwards_over_each_transport(#[values("14", "18")] draft: &str, #[value
 
     let (relay_thread, relay_stop) = node::run_stoppable(relay_args);
     let (pub_thread, pub_stop) = node::run_stoppable(pub_args);
-    relay_stop.wait_namespace(track.namespace());
+    relay_stop.wait_announcers(track.namespace(), 1);
     let (sub_thread, sub_stop) = node::run_stoppable(sub_args);
     sub_stop.wait_subscribed(&track);
 
@@ -208,7 +208,7 @@ fn relay_forwards_upstream_only_if_wanted_or_prewarm(#[case] prewarm: bool, #[ca
 
     let (relay_thread, relay_stop) = node::run_stoppable(relay_args);
     let (pub_thread, pub_stop) = node::run_stoppable(pub_args);
-    relay_stop.wait_namespace(track.namespace());
+    relay_stop.wait_announcers(track.namespace(), 1);
     let (paused_thread, paused_stop) = node::run_stoppable(sub_args(false));
     paused_stop.wait_subscribed(&track);
     let (sub_thread, sub_stop) = node::run_stoppable(sub_args(true));
@@ -860,7 +860,7 @@ fn relay_keeps_subscriber_priority_downstream() {
 
     let (relay_thread, relay_stop) = node::run_stoppable(relay_args);
     let (pub_thread, pub_stop) = node::run_stoppable(pub_args);
-    relay_stop.wait_namespace(track.namespace());
+    relay_stop.wait_announcers(track.namespace(), 1);
     let (sub_thread, sub_stop) = node::run_stoppable(sub_args);
     sub_stop.wait_subscribed(&track);
     write_and_close(pub_w, TEST_LINES);
@@ -899,7 +899,7 @@ fn relay_accepts_the_namespaces_its_wildcard_matches() {
     let (relay_thread, relay_stop) = node::run_stoppable(relay_args);
     let (allowed_thread, allowed_stop) = node::run_stoppable(announcer(&allowed));
     let (other_thread, other_stop) = node::run_stoppable(announcer(&other));
-    relay_stop.wait_namespace(allowed.namespace());
+    relay_stop.wait_announcers(allowed.namespace(), 1);
     relay_stop.wait_sessions(2);
     // the refusal travels with the other's announcement, a round trip on loopback
     std::thread::sleep(Duration::from_millis(100));

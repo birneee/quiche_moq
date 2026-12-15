@@ -32,6 +32,18 @@ impl MoqPipe {
         self.server().poll_all();
         Ok(())
     }
+
+    /// What the server sends reaches the client, the client's ACKs are held back: the server's loss detection
+    /// doesn't run, e.g. so a packet a test dropped isn't sent again.
+    pub fn deliver_to_client(&mut self) -> Result<(), quiche::Error> {
+        match quiche::test_utils::emit_flight(&mut self.pipe.server) {
+            Ok(flight) => quiche::test_utils::process_flight(&mut self.pipe.client, flight)?,
+            Err(quiche::Error::Done) => {}
+            Err(e) => return Err(e),
+        }
+        self.client().poll_all();
+        Ok(())
+    }
 }
 
 pub fn init_moq_pipe(config: Config) -> MoqPipe {

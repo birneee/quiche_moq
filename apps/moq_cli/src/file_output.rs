@@ -699,8 +699,8 @@ mod tests {
         let mut cache = ObjectCache::new(8, 64, 64);
         let mut intake = moq_session::Intake::new();
         let mut stats = TrackStats::default();
-        let mut tick = |pipe: &mut MoqPipe, cache: &mut ObjectCache| {
-            pipe.advance().unwrap();
+        let mut tick = |pipe: &mut MoqPipe, cache: &mut ObjectCache, both_ways: bool| {
+            if both_ways { pipe.advance() } else { pipe.deliver_to_client() }.unwrap();
             let mut client = pipe.client();
             intake.read(
                 client.session,
@@ -715,7 +715,7 @@ mod tests {
             }
         };
         let (mut out, file) = output(OutputKind::fmp4(OutputTimestamps::Source), None, None);
-        tick(&mut pipe, &mut cache);
+        tick(&mut pipe, &mut cache, true);
         out.drain(&cache, &KeyValuePairs::new(), None);
         assert_eq!(out.last_written, Some(first));
         assert_eq!(cache.find(partial).unwrap().readable_from(0), b"ab");
@@ -735,7 +735,7 @@ mod tests {
             .session
             .fin_send_subgroup(alias, partial.group, 0, &mut server.t);
         send(&mut pipe, next, 4, b"next", true);
-        tick(&mut pipe, &mut cache);
+        tick(&mut pipe, &mut cache, false);
         assert_eq!(
             cache.find(partial).unwrap().state(),
             ObjectState::Progressing
@@ -753,7 +753,7 @@ mod tests {
             moq_wire::ResetCode::DeliveryTimeout,
             &mut server.t,
         );
-        tick(&mut pipe, &mut cache);
+        tick(&mut pipe, &mut cache, true);
         assert_eq!(
             pipe.pipe.client.stats().reset_stream_count_remote,
             reset_count + 1
