@@ -4437,7 +4437,7 @@ dependencies = [
 [[package]]
 name = "quiche_endpoint"
 version = "0.1.0"
-source = "git+https://github.com/birneee/quiche_endpoint#59ac5be6f89bdc00e65153b07d4493fd358ac7f9"
+source = "git+https://github.com/birneee/quiche_endpoint#9617fbf8776e57daf3e150d30ac5eac2c77fec31"
 dependencies = [
  "boring",
  "log",
@@ -4467,7 +4467,7 @@ dependencies = [
 [[package]]
 name = "quiche_mio_runner"
 version = "0.1.0"
-source = "git+https://github.com/birneee/quiche_mio_runner#25c35b7f909d575262c5af672ac023b1f70d4de9"
+source = "git+https://github.com/birneee/quiche_mio_runner#18f318a9a55d22b0b71fb03d8126649160534630"
 dependencies = [
  "libc",
  "log",
