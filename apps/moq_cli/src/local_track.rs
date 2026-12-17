@@ -246,7 +246,8 @@ impl LocalTrack {
     /// Writes what each `--out` of the track can, the first object expected where its subscriptions start.
     pub(crate) fn drain_outputs(&mut self) {
         let start = self.subscriptions.iter().filter_map(|s| s.start).min();
-        for out in &mut self.file_outputs { out.drain(&self.cache, &self.track_properties, start); }
+        let now = Instant::now();
+        for out in &mut self.file_outputs { out.drain(&self.cache, &self.track_properties, start, now); }
     }
 
     /// A line: no LOC media, no properties but the debug timestamp.

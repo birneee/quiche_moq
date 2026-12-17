@@ -148,19 +148,19 @@ impl FileOutputState {
     /// exhausted, or the next object waits for earlier ones (`due`); `start` is
     /// where the subscriptions begin, the first object expected.
     /// Call on every WRITABLE event, after every cache push, and once due.
-    pub fn drain(&mut self, cache: &ObjectCache, track_properties: &KeyValuePairs, start: Option<Location>) {
+    pub fn drain(&mut self, cache: &ObjectCache, track_properties: &KeyValuePairs, start: Option<Location>, now: Instant) {
         self.due = None;
         drain_pending(&self.file, &mut self.buf, &mut self.buf_offset);
         if !self.buf.is_empty() { return; }
 
         while let Some(obj) = cache.next_after(self.last_written) {
             let loc = obj.location();
-            if self.timed_out(&obj, track_properties) {
+            if self.timed_out(&obj, track_properties, now) {
                 self.last_written = Some(loc);
                 continue;
             }
             if obj.state() == ObjectState::Progressing { break; }
-            if let Some(due) = self.wait(cache, track_properties, &obj, start) {
+            if let Some(due) = self.wait(cache, track_properties, &obj, start, now) {
                 self.due = Some(due);
                 return;
             }
@@ -172,7 +172,7 @@ impl FileOutputState {
             // delimiter for content that was never actually received.
             // An Object Status without payload, e.g. End of Group, has no content either.
             if obj.state() != ObjectState::Canceled && obj.status() == ObjectStatus::Normal {
-                self.stage_object(obj, cache, track_properties);
+                self.stage_object(obj, cache, track_properties, now);
             }
             self.last_written = Some(loc);
 
@@ -184,7 +184,7 @@ impl FileOutputState {
     /// Whether `obj`, the next one, isn't to be written: its Subgroup timed out, or the output got to it longer than
     /// the delivery timeout after its first byte arrived, which times out the rest of its Subgroup too. An object
     /// still arriving while the output waits for it isn't late, as a relay forwards it from its first byte.
-    fn timed_out(&mut self, obj: &CachedObjectRef<'_>, track_properties: &KeyValuePairs) -> bool {
+    fn timed_out(&mut self, obj: &CachedObjectRef<'_>, track_properties: &KeyValuePairs, now: Instant) -> bool {
         let loc = obj.location();
         let subgroup = (!obj.datagram()).then_some((loc.group, obj.subgroup_id()));
         self.timed_out_subgroups.retain(|&(group, _)| group >= loc.group);
@@ -193,7 +193,7 @@ impl FileOutputState {
         }
         let reached = match self.next {
             Some((next, since)) if next == loc => since,
-            _ => self.next.insert((loc, Instant::now())).1,
+            _ => self.next.insert((loc, now)).1,
         };
         // TODO the publisher's timeouts given on the first object of a Subgroup override the track's for it (§8)
         let timeouts = self.delivery_timeouts.shorter(DeliveryTimeouts::of_properties(track_properties));
@@ -207,7 +207,7 @@ impl FileOutputState {
 
     /// When `obj`, the next cached object, is due while an object before it may still arrive, `None` to write it
     /// now: without a maximum jitter, if it is the first one expected, or once the jitter buffer plays it.
-    fn wait(&mut self, cache: &ObjectCache, track_properties: &KeyValuePairs, obj: &CachedObjectRef<'_>, start: Option<Location>) -> Option<Instant> {
+    fn wait(&mut self, cache: &ObjectCache, track_properties: &KeyValuePairs, obj: &CachedObjectRef<'_>, start: Option<Location>, now: Instant) -> Option<Instant> {
         let jitter = self.jitter.as_ref()?;
         let loc = obj.location();
         let expected = self.last_written.map(Location::next).or(start)?;
@@ -218,11 +218,10 @@ impl FileOutputState {
         let (_, arrival, arrived) = match self.head {
             Some(head) if head.0 == loc => head,
             _ => {
-                let arrived = obj.completed_at().map_or_else(Instant::now, moq_wire::Timestamp::instant);
+                let arrived = obj.completed_at().map_or(now, moq_wire::Timestamp::instant);
                 *self.head.insert((loc, jitter.arrived(obj.properties(), track_properties, arrived), arrived))
             }
         };
-        let now = Instant::now();
         let due = match arrival {
             Arrival::Sent(sent) => now + jitter.wait(sent, now),
             Arrival::Late => now,
@@ -233,7 +232,7 @@ impl FileOutputState {
 
     /// Copies `obj`'s payload out of `cache` (which may evict it before a
     /// blocking sink finishes draining `buf`) and encodes it into `buf`.
-    fn stage_object(&mut self, obj: CachedObjectRef<'_>, cache: &ObjectCache, track_properties: &KeyValuePairs) {
+    fn stage_object(&mut self, obj: CachedObjectRef<'_>, cache: &ObjectCache, track_properties: &KeyValuePairs, now: Instant) {
         let loc = obj.location();
         let payload = obj.readable_from(0);
         let props = LocProperties::from_kvps(obj.properties());
@@ -287,8 +286,8 @@ impl FileOutputState {
                     let tfdt = match timestamps {
                         OutputTimestamps::Source => decode_time,
                         OutputTimestamps::Immediate => {
-                            let since_first = first_written.map_or(0, |first| u64::try_from(first.elapsed().as_micros()).unwrap_or(u64::MAX));
-                            first_written.get_or_insert_with(Instant::now);
+                            let since_first = first_written.map_or(0, |first| u64::try_from(now.saturating_duration_since(first).as_micros()).unwrap_or(u64::MAX));
+                            first_written.get_or_insert(now);
                             // increasing, though a backlog is written within the same µs
                             *written_decode_time = match previous_decode_time {
                                 Some(_) => since_first.max(written_decode_time.saturating_add(1)),
@@ -410,11 +409,13 @@ mod tests {
     }
 
     const OLD: Duration = Duration::from_secs(1);
-    const TIMEOUT: Duration = Duration::from_millis(100);
+    const TIMEOUT_MILLIS: u64 = 100;
+    const TIMEOUT: Duration = Duration::from_millis(TIMEOUT_MILLIS);
 
     /// An object timed out isn't written, nor the rest of its Subgroup; another Subgroup and the next Group are.
     #[test]
     fn a_timed_out_object_ends_its_subgroup() {
+        let now = Instant::now();
         let mut cache = ObjectCache::new(8, 64, 64);
         put(&mut cache, loc(0, 0), 0, b"a0", Duration::ZERO);
         put(&mut cache, loc(0, 1), 0, b"a1", OLD);
@@ -422,42 +423,43 @@ mod tests {
         put(&mut cache, loc(0, 3), 1, b"b3", Duration::ZERO);
         put(&mut cache, loc(1, 0), 0, b"c0", Duration::ZERO);
         let (mut out, file) = output(OutputKind::lines(b'\n'), None, Some(TIMEOUT));
-        out.drain(&cache, &KeyValuePairs::new(), None);
+        out.drain(&cache, &KeyValuePairs::new(), None, now);
         assert_eq!(written(&file), "a0\nb3\nc0\n");
     }
 
     /// An object still arriving when the output gets to it isn't late, however long it takes.
     #[test]
     fn an_object_arriving_slowly_is_not_late() {
+        let now = Instant::now();
         let mut cache = ObjectCache::new(8, 64, 64);
         cache.begin(NewObject::new(loc(0, 0), 2, moq_wire::Timestamp::now())).unwrap();
         let (mut out, file) = output(OutputKind::lines(b'\n'), None, Some(TIMEOUT));
-        out.drain(&cache, &KeyValuePairs::new(), None);
-        std::thread::sleep(TIMEOUT * 2);
+        out.drain(&cache, &KeyValuePairs::new(), None, now);
         let mut object = cache.find_mut(loc(0, 0)).unwrap();
         object.unfilled().copy_from_slice(b"a0");
         object.advance_write_pos(2);
         object.note_completed(moq_wire::Timestamp::now());
-        out.drain(&cache, &KeyValuePairs::new(), None);
+        out.drain(&cache, &KeyValuePairs::new(), None, now + TIMEOUT * 2);
         assert_eq!(written(&file), "a0\n");
     }
 
     /// Like a subscription's: of the output's and the publisher's, a Track Property, the smaller applies, 0 is none.
     #[test]
     fn the_smaller_of_the_outputs_and_the_publishers_timeout_applies() {
+        let now = Instant::now();
         use moq_wire::property::OBJECT_DELIVERY_TIMEOUT;
         let publisher = |millis| [moq_wire::KeyValuePair::Varint(OBJECT_DELIVERY_TIMEOUT, millis)].into_iter().collect::<KeyValuePairs>();
         for (own, track, written_out) in [
             (None, KeyValuePairs::new(), "a\n"),
             (Some(TIMEOUT), KeyValuePairs::new(), ""),
-            (None, publisher(100), ""),
-            (Some(Duration::from_secs(10)), publisher(100), ""),
+            (None, publisher(TIMEOUT_MILLIS), ""),
+            (Some(Duration::from_secs(10)), publisher(TIMEOUT_MILLIS), ""),
             (Some(Duration::ZERO), publisher(0), "a\n"),
         ] {
             let mut cache = ObjectCache::new(8, 64, 64);
             put(&mut cache, loc(0, 0), 0, b"a", OLD);
             let (mut out, file) = output(OutputKind::lines(b'\n'), None, own);
-            out.drain(&cache, &track, None);
+            out.drain(&cache, &track, None, now);
             assert_eq!(written(&file), written_out, "own {own:?}, publisher's {track:?}");
         }
     }
@@ -465,15 +467,16 @@ mod tests {
     /// A datagram belongs to no Subgroup: only itself times out, also by the publisher's SUBGROUP_DELIVERY_TIMEOUT.
     #[test]
     fn a_timed_out_datagram_is_dropped_alone() {
+        let now = Instant::now();
         use moq_wire::property::SUBGROUP_DELIVERY_TIMEOUT;
-        let publisher: KeyValuePairs = [moq_wire::KeyValuePair::Varint(SUBGROUP_DELIVERY_TIMEOUT, 100)].into_iter().collect();
+        let publisher: KeyValuePairs = [moq_wire::KeyValuePair::Varint(SUBGROUP_DELIVERY_TIMEOUT, TIMEOUT_MILLIS)].into_iter().collect();
         for (own, track) in [(Some(TIMEOUT), KeyValuePairs::new()), (None, publisher)] {
             let mut cache = ObjectCache::new(8, 64, 64);
             for (object, age, payload) in [(0, OLD, b"0"), (1, Duration::ZERO, b"1")] {
                 put_object(&mut cache, NewObject { datagram: true, ..NewObject::new(loc(0, object), 1, moq_wire::Timestamp::now() - age) }, payload);
             }
             let (mut out, file) = output(OutputKind::lines(b'\n'), None, own);
-            out.drain(&cache, &track, None);
+            out.drain(&cache, &track, None, now);
             assert_eq!(written(&file), "1\n", "own {own:?}, publisher's {track:?}");
         }
     }
@@ -481,28 +484,30 @@ mod tests {
     /// Without a maximum jitter, an object arriving after a later one was written is dropped.
     #[test]
     fn without_jitter_a_late_object_is_dropped() {
+        let now = Instant::now();
         let mut cache = ObjectCache::new(8, 64, 64);
         let (mut out, file) = lines(None);
         put_group(&mut cache, 0, b"a");
         put_group(&mut cache, 2, b"c");
-        out.drain(&cache, &KeyValuePairs::new(), Some(loc(0, 0)));
+        out.drain(&cache, &KeyValuePairs::new(), Some(loc(0, 0)), now);
         put_group(&mut cache, 1, b"b");
-        out.drain(&cache, &KeyValuePairs::new(), Some(loc(0, 0)));
+        out.drain(&cache, &KeyValuePairs::new(), Some(loc(0, 0)), now);
         assert_eq!(written(&file), "a\nc\n");
     }
 
     /// With one, an object waits while an earlier one may still arrive, the next ones expected don't.
     #[test]
     fn with_jitter_an_object_waits_for_earlier_ones() {
+        let now = Instant::now();
         let mut cache = ObjectCache::new(8, 64, 64);
         let (mut out, file) = lines(Some(Duration::from_secs(10)));
         put_group(&mut cache, 0, b"a");
         put_group(&mut cache, 2, b"c");
-        out.drain(&cache, &KeyValuePairs::new(), Some(loc(0, 0)));
+        out.drain(&cache, &KeyValuePairs::new(), Some(loc(0, 0)), now);
         assert_eq!(written(&file), "a\n");
-        assert!(out.due().is_some_and(|due| due > Instant::now()));
+        assert!(out.due().is_some_and(|due| due > now));
         put_group(&mut cache, 1, b"b");
-        out.drain(&cache, &KeyValuePairs::new(), Some(loc(0, 0)));
+        out.drain(&cache, &KeyValuePairs::new(), Some(loc(0, 0)), now);
         assert_eq!(written(&file), "a\nb\nc\n");
         assert_eq!(out.due(), None);
     }
@@ -510,74 +515,78 @@ mod tests {
     /// The first object expected is where the subscription starts: a later one cached first waits for it.
     #[test]
     fn the_first_object_expected_is_the_start() {
+        let now = Instant::now();
         let mut cache = ObjectCache::new(8, 64, 64);
         let (mut out, file) = lines(Some(Duration::from_secs(10)));
         put_group(&mut cache, 1, b"b");
-        out.drain(&cache, &KeyValuePairs::new(), Some(loc(0, 0)));
+        out.drain(&cache, &KeyValuePairs::new(), Some(loc(0, 0)), now);
         assert_eq!(written(&file), "");
         put_group(&mut cache, 0, b"a");
-        out.drain(&cache, &KeyValuePairs::new(), Some(loc(0, 0)));
+        out.drain(&cache, &KeyValuePairs::new(), Some(loc(0, 0)), now);
         assert_eq!(written(&file), "a\nb\n");
     }
 
     /// Once due, the gap is passed over.
     #[test]
     fn a_waiting_object_is_written_once_due() {
+        let now = Instant::now();
         let mut cache = ObjectCache::new(8, 64, 64);
         let (mut out, file) = lines(Some(Duration::from_millis(20)));
         put_group(&mut cache, 0, b"a");
         put_group(&mut cache, 2, b"c");
-        out.drain(&cache, &KeyValuePairs::new(), Some(loc(0, 0)));
-        std::thread::sleep(Duration::from_millis(30));
-        out.drain(&cache, &KeyValuePairs::new(), Some(loc(0, 0)));
+        out.drain(&cache, &KeyValuePairs::new(), Some(loc(0, 0)), now);
+        out.drain(&cache, &KeyValuePairs::new(), Some(loc(0, 0)), out.due().unwrap());
         assert_eq!(written(&file), "a\nc\n");
     }
 
     /// An Object Status without payload has no content to write.
     #[test]
     fn a_status_is_not_written() {
+        let now = Instant::now();
         let mut cache = ObjectCache::new(8, 64, 64);
         let (mut out, file) = lines(None);
         put_group(&mut cache, 0, b"a");
         put_group(&mut cache, 1, b"");
         cache.find_mut(loc(1, 0)).unwrap().set_status(ObjectStatus::EndOfGroup);
-        out.drain(&cache, &KeyValuePairs::new(), None);
+        out.drain(&cache, &KeyValuePairs::new(), None, now);
         assert_eq!(written(&file), "a\n");
     }
 
     #[test]
     fn fmp4_timestamps_are_the_sources_by_default() {
+        let now = Instant::now();
         let (mut out, file) = output(OutputKind::fmp4(OutputTimestamps::Source), None, None);
         let mut track = video_track();
         track.push_sample(b"first", true, 10_000, 0, false);
-        out.drain(&track.cache, &KeyValuePairs::new(), None);
+        out.drain(&track.cache, &KeyValuePairs::new(), None, now);
         track.push_sample(b"second", false, 43_333, 0, false);
-        out.drain(&track.cache, &KeyValuePairs::new(), None);
+        out.drain(&track.cache, &KeyValuePairs::new(), None, now);
         assert_eq!(decode_times(&file), [10_000, 43_333]);
     }
 
     #[test]
     fn fmp4_immediate_timestamps_are_the_time_since_the_first_written() {
+        let now = Instant::now();
         let (mut out, file) = output(OutputKind::fmp4(OutputTimestamps::Immediate), None, None);
         let mut track = video_track();
         track.push_sample(b"first", true, 10_000, 0, false);
-        out.drain(&track.cache, &KeyValuePairs::new(), None);
-        std::thread::sleep(Duration::from_millis(20));
+        out.drain(&track.cache, &KeyValuePairs::new(), None, now);
         track.push_sample(b"second", false, 5_000_000, 0, false);
-        out.drain(&track.cache, &KeyValuePairs::new(), None);
+        out.drain(&track.cache, &KeyValuePairs::new(), None, now + Duration::from_millis(20));
         let decode_times = decode_times(&file);
         assert_eq!(decode_times[0], 0);
-        assert!((20_000..1_000_000).contains(&decode_times[1]), "{decode_times:?}");
+        assert_eq!(decode_times[1], 20_000);
     }
 
     #[test]
     fn fmp4_immediate_timestamps_increase_through_a_backlog() {
+        let now = Instant::now();
         let (mut out, file) = output(OutputKind::fmp4(OutputTimestamps::Immediate), None, None);
         let mut track = video_track();
         for index in 0..5 {
             track.push_sample(b"frame", index == 0, index * 33_333, 0, false);
         }
-        out.drain(&track.cache, &KeyValuePairs::new(), None);
+        out.drain(&track.cache, &KeyValuePairs::new(), None, now);
         let decode_times = decode_times(&file);
         assert_eq!(decode_times.len(), 5);
         assert!(decode_times.windows(2).all(|pair| pair[0] < pair[1]), "{decode_times:?}");
@@ -585,17 +594,19 @@ mod tests {
 
     #[test]
     fn fmp4_without_timestamp_continues_after_the_previous_sample() {
+        let now = Instant::now();
         let mut cache = ObjectCache::new(8, 64, 64);
         for (object, timestamp) in [(0, Some(1_000)), (1, Some(2_000)), (2, None)] {
             put_video(&mut cache, loc(0, object), timestamp);
         }
         let (mut out, file) = output(OutputKind::fmp4(OutputTimestamps::Source), None, None);
-        out.drain(&cache, &KeyValuePairs::new(), None);
+        out.drain(&cache, &KeyValuePairs::new(), None, now);
         assert_eq!(decode_times(&file), [1_000, 2_000, 3_000]);
     }
 
     #[test]
     fn fmp4_keeps_source_durations_across_a_timestamp_gap() {
+        let now = Instant::now();
         let mut input = tempfile::tempfile().unwrap();
         input.write_all(&fmp4_write::ftyp()).unwrap();
         input.write_all(&fmp4_write::moov(&[(90_000, b"avc1")])).unwrap();
@@ -608,19 +619,20 @@ mod tests {
         assert!(input.drain_into(&mut track, false));
 
         let (mut out, file) = output(OutputKind::fmp4(OutputTimestamps::Source), None, None);
-        out.drain(&track.cache, &KeyValuePairs::new(), None);
+        out.drain(&track.cache, &KeyValuePairs::new(), None, now);
         let samples: Vec<(u64, u32)> = samples(&file).iter().map(|sample| (sample.decode_time, sample.duration)).collect();
         assert_eq!(samples, [(0, 16_666), (8_000_000, 25_000), (8_025_000, 16_666)]);
     }
 
     #[test]
     fn fmp4_reuses_the_last_duration_across_a_legacy_object_gap() {
+        let now = Instant::now();
         let mut cache = ObjectCache::new(8, 64, 64);
         for (location, dts) in [(loc(0, 0), 0), (loc(0, 1), 16_666), (loc(8, 0), 8_000_000)] {
             put_video(&mut cache, location, Some(dts));
         }
         let (mut out, file) = output(OutputKind::fmp4(OutputTimestamps::Source), None, None);
-        out.drain(&cache, &KeyValuePairs::new(), None);
+        out.drain(&cache, &KeyValuePairs::new(), None, now);
         let samples: Vec<(u64, u32)> = samples(&file).iter().map(|sample| (sample.decode_time, sample.duration)).collect();
         assert_eq!(samples, [(0, 0), (16_666, 16_666), (8_000_000, 16_666)]);
     }
@@ -628,6 +640,7 @@ mod tests {
     /// A legacy cadence is learned across a group ended by an End of Group status.
     #[test]
     fn fmp4_learns_the_cadence_across_an_end_of_group_status() {
+        let now = Instant::now();
         let mut cache = ObjectCache::new(8, 64, 64);
         put_video(&mut cache, loc(0, 0), Some(0));
         put_object(&mut cache, NewObject::new(loc(0, 1), 0, moq_wire::Timestamp::now()), b"");
@@ -635,13 +648,14 @@ mod tests {
         put_video(&mut cache, loc(1, 0), Some(20_000));
         put_video(&mut cache, loc(1, 1), Some(40_000));
         let (mut out, file) = output(OutputKind::fmp4(OutputTimestamps::Source), None, None);
-        out.drain(&cache, &KeyValuePairs::new(), None);
+        out.drain(&cache, &KeyValuePairs::new(), None, now);
         let durations: Vec<u32> = samples(&file).iter().map(|sample| sample.duration).collect();
         assert_eq!(durations, [0, 20_000, 20_000]);
     }
 
     #[test]
     fn reset_after_out_of_order_fin_unblocks_next_keyframe() {
+        let now = Instant::now();
         use crate::local_track::{TrackStats, cancel_abandoned};
         use moq_core::test_utils::{next_subscribe, subscribe_response};
         use moq_loc::{LocProperty, VideoConfig};
@@ -716,7 +730,7 @@ mod tests {
         };
         let (mut out, file) = output(OutputKind::fmp4(OutputTimestamps::Source), None, None);
         tick(&mut pipe, &mut cache, true);
-        out.drain(&cache, &KeyValuePairs::new(), None);
+        out.drain(&cache, &KeyValuePairs::new(), None, now);
         assert_eq!(out.last_written, Some(first));
         assert_eq!(cache.find(partial).unwrap().readable_from(0), b"ab");
 
@@ -741,7 +755,7 @@ mod tests {
             ObjectState::Progressing
         );
         assert_eq!(cache.find(next).unwrap().state(), ObjectState::Completed);
-        out.drain(&cache, &KeyValuePairs::new(), None);
+        out.drain(&cache, &KeyValuePairs::new(), None, now);
         assert_eq!(out.last_written, Some(first));
 
         let reset_count = pipe.pipe.client.stats().reset_stream_count_remote;
@@ -759,7 +773,7 @@ mod tests {
             reset_count + 1
         );
         assert_eq!(cache.find(partial).unwrap().state(), ObjectState::Canceled);
-        out.drain(&cache, &KeyValuePairs::new(), None);
+        out.drain(&cache, &KeyValuePairs::new(), None, now);
         let mut demux = crate::fmp4_demux::FMp4Demuxer::new();
         demux.push(&std::fs::read(file.path()).unwrap());
         for expected in [b"first".as_slice(), b"next"] {
