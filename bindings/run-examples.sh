@@ -19,7 +19,7 @@ track=bindings--test
 log=$(mktemp)
 target/debug/examples/quinn_time_server 127.0.0.1:0 "$track" > "$log" 2>&1 &
 server=$!
-trap 'kill $server; rm "$log"' EXIT
+trap '[[ $? == 0 ]] || sed "s/^/server: /" "$log" >&2; kill $server; rm "$log"' EXIT
 timeout 10 bash -c "until grep -q '^listening on' '$log'; do sleep 0.1; done"
 hash=$(sed -n 's/^certificate hash //p' "$log")
 url=https://$(sed -n 's/^listening on //p' "$log")
