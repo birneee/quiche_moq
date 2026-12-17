@@ -28,3 +28,4 @@ futures-timer = { version = "3", features = ["wasm-bindgen"] }
 moq_loc = { workspace = true }
 futures = { version = "0.3", default-features = false, features = ["executor"] }
 moq_core = { workspace = true, features = ["test-utils"] }
+rstest = { workspace = true }

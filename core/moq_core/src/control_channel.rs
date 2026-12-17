@@ -452,7 +452,7 @@ impl ControlChannel {
     /// shared control channel — SETUP, REQUEST_UPDATE, PUBLISH_DONE, etc.
     /// Fails if the control stream can't be written, e.g. the peer stopped it.
     pub(crate) fn send_control(&mut self, cm: &ControlMessageEnum, version: Version, t: &mut impl Transport) -> Result<()> {
-        let Some(topology) = self.topology else { panic!("control channel not opened yet") };
+        let Some(topology) = self.topology else { return Err(Error::NotSetUp) };
         Self::encode_and_queue(&mut self.pending_control_messages, topology.out_id(), version, cm, t)
     }
 

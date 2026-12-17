@@ -437,7 +437,7 @@ impl<Q: DropQueue> MoqTransportSession<Q> {
         self.tokens_sent(request_id, sent.is_ok());
         match sent {
             Ok(()) => Ok(()),
-            Err(e @ (Error::Done | Error::InsufficientCapacity)) => Err(e),
+            Err(e @ (Error::Done | Error::InsufficientCapacity | Error::NotSetUp)) => Err(e),
             Err(e) => {
                 self.control_stream_failed(e, t);
                 Err(Error::SessionClosed)

@@ -40,6 +40,8 @@ pub enum Error {
     /// The peer withdrew the request before it was answered. Permanent,
     /// forget the request.
     RequestCancelled,
+    /// Up to draft 16, a server's request before the client's control stream: it waits for `initialized()`.
+    NotSetUp,
     /// The session is closed, nothing reaches the peer anymore. Permanent.
     SessionClosed,
     /// The same Object (Group ID + Object ID) was received more than once

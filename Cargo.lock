@@ -3219,6 +3219,7 @@ dependencies = [
  "moq_object_cache",
  "moq_playback",
  "moq_session",
+ "rstest",
  "web-time",
 ]
 

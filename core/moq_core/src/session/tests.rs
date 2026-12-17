@@ -1685,6 +1685,16 @@ fn draft_17_request_before_setup_waits_for_it() {
     assert_eq!(next_subscribe(&mut p.server).request_id(), subscription.request_id());
 }
 
+/// Up to draft 16 the server's control stream is the client's: a request before it isn't sent, the session stays.
+#[test]
+fn draft_16_server_request_before_the_control_stream_is_not_set_up() {
+    let config = Config { ignore_max_request_quota: true, ..Config::pinned(moq_wire::MOQ_VERSION_DRAFT_16) };
+    let mut p = crate::test_utils::unconnected_mock_pipe(config.clone(), config);
+    let subscribed = p.server.subscribe(&"n1--t1".parse().unwrap(), SubscribeOptions::default(), &mut p.server_t);
+    assert!(matches!(subscribed, Err(Error::NotSetUp)));
+    assert!(!p.server.closed);
+}
+
 /// A data stream read before the uni control stream is told apart by its first byte, which it keeps (draft-ietf-moq-transport-19 §3.3).
 #[test]
 fn draft_17_data_stream_before_the_control_stream_is_told_apart() {

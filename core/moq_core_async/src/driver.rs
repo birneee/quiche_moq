@@ -474,6 +474,8 @@ impl<T: AsyncTransport> Driver<T> {
         let (queue, commands) = mpsc::unbounded();
         let (requests, incoming) = mpsc::unbounded();
         let handle = Commands { queue, wake: session.notifier() };
+        // the first cycle hands out what arrived with the setup
+        handle.wake.notify();
         let moq_session = MoqSession { commands: handle.clone(), stats: Arc::default() };
         let driver = Self {
             waker: session.notifier().waker(),
@@ -513,8 +515,11 @@ impl<T: AsyncTransport> Driver<T> {
     async fn cycle(&mut self) -> Result<(), T::FlushError> {
         let fetch_deadline = self.fetching.values().map(|fetching| fetching.idle_deadline).min();
         self.session.wait_for_wake_or(fetch_deadline).await;
-        self.run_commands();
         self.session.begin_handle();
+        // a server's session is handed out before the client's SETUP: the commands wait for it, its limits and version
+        if self.session.session().initialized() {
+            self.run_commands();
+        }
         self.handle_events();
         self.answer_joining_fetches();
         self.fill_tracks();
@@ -894,7 +899,7 @@ mod tests {
     use futures::executor::LocalPool;
     use futures::task::LocalSpawnExt;
     use moq_core::test_utils::{mock_transports, MockTransport};
-    use moq_core::wire::{KeyValuePair, Location, ResetCode, SessionCloseCode, VarintKey, MOQ_VERSION_DRAFT_19};
+    use moq_core::wire::{KeyValuePair, Location, ResetCode, SessionCloseCode, VarintKey, Version, MOQ_VERSION_DRAFT_16, MOQ_VERSION_DRAFT_19};
     use moq_core::StreamError;
 
     use super::*;
@@ -1027,18 +1032,49 @@ mod tests {
     /// A session and the requests of its peer.
     type Side = (Session, Requests);
 
-    /// A connected client and server on `pool`, and their connection.
-    fn connected(pool: &mut LocalPool) -> (Side, Side, Rc<Network>) {
+    /// The client's and the server's side of a connection, and the connection.
+    fn pipes() -> (Pipe, Pipe, Rc<Network>) {
         let (client_t, server_t) = mock_transports();
         let (client_wake, server_wake) = (Notify::new(), Notify::new());
         let network = Rc::new(Network::default());
         let pipe = |t, wake: &Notify, peer_wake: &Notify| Pipe { t, wrote: false, wake: wake.clone(), peer_wake: peer_wake.clone(), network: network.clone() };
-        let config = || Config::pinned(MOQ_VERSION_DRAFT_19);
-        let (server, server_requests, server_driver) = MoqSession::accept(pipe(server_t, &server_wake, &client_wake), config()).unwrap();
-        pool.spawner().spawn_local(server_driver).unwrap();
-        let (client, client_requests, client_driver) = pool.run_until(MoqSession::connect(pipe(client_t, &client_wake, &server_wake), config())).unwrap();
-        pool.spawner().spawn_local(client_driver).unwrap();
-        ((client, client_requests), (server, server_requests), network)
+        (pipe(client_t, &client_wake, &server_wake), pipe(server_t, &server_wake, &client_wake), network)
+    }
+
+    /// The server's session on `pool`, its driver spawned.
+    fn accepted_server(pool: &mut LocalPool, pipe: Pipe, version: Version) -> Side {
+        let (server, requests, driver) = MoqSession::accept(pipe, Config::pinned(version)).unwrap();
+        pool.spawner().spawn_local(driver).unwrap();
+        (server, requests)
+    }
+
+    /// The client's session on `pool` once set up, its driver spawned.
+    fn connected_client(pool: &mut LocalPool, pipe: Pipe, version: Version) -> Side {
+        let (client, requests, driver) = pool.run_until(MoqSession::connect(pipe, Config::pinned(version))).unwrap();
+        pool.spawner().spawn_local(driver).unwrap();
+        (client, requests)
+    }
+
+    /// A connected client and server on `pool`, and their connection.
+    fn connected(pool: &mut LocalPool) -> (Side, Side, Rc<Network>) {
+        let (client_pipe, server_pipe, network) = pipes();
+        let server = accepted_server(pool, server_pipe, MOQ_VERSION_DRAFT_19);
+        (connected_client(pool, client_pipe, MOQ_VERSION_DRAFT_19), server, network)
+    }
+
+    /// A server's session is handed out before the client's SETUP: a request waits for it. Up to draft 16 the
+    /// server's control stream is the client's.
+    #[rstest::rstest]
+    fn a_server_requests_before_the_setup(#[values(MOQ_VERSION_DRAFT_16, MOQ_VERSION_DRAFT_19)] version: Version) {
+        let mut pool = LocalPool::new();
+        let (client_pipe, server_pipe, _) = pipes();
+        let (server, _) = accepted_server(&mut pool, server_pipe, version);
+        let subscribed = pool.spawner().spawn_local_with_handle(async move { server.subscribe("namespace--track").await.map(drop) }).unwrap();
+        pool.run_until_stalled();
+        let (_client, mut requests) = connected_client(&mut pool, client_pipe, version);
+        let published = pool.spawner().spawn_local_with_handle(async move { requests.next().await.unwrap().accept().await.map(drop) }).unwrap();
+        pool.run_until(subscribed).unwrap();
+        pool.run_until(published).unwrap();
     }
 
     /// The client subscribed to a track the server publishes.

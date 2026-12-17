@@ -118,7 +118,7 @@ impl<S: Session, Q> SessionTransport<S, Q> {
             }
             if let Some(mut recv) = recv {
                 match self.recv.get_mut(&id) {
-                    Some(entry) => entry.stream = Some(recv),
+                    Some(entry) => entry.attach(recv),
                     None => recv.stop(ResetCode::Canceled.to_u32()),
                 }
             }
@@ -255,12 +255,12 @@ impl<S: Session, Q: DropQueue> AsyncTransport for SessionTransport<S, Q> {
     }
 
     /// Opens handed out streams and writes what they buffered.
-    /// - a stream the session read from is polled again: it wakes the next cycle once it has more, or right
+    /// - a new stream or one the session read from is polled again: it wakes the next cycle once it has more, or right
     ///   away if it has; a stream left unread does not, its reader wakes the session
     fn flush_sends(&mut self) -> impl Future<Output = Result<(), SessionClosed>> {
         self.open_streams();
         let cx = &mut Context::from_waker(&self.waker);
-        let mut has_more = |recv: &mut Recv<S::RecvStream>| std::mem::take(&mut recv.progressed) && recv.poll_ready(cx);
+        let mut has_more = |recv: &mut Recv<S::RecvStream>| std::mem::take(&mut recv.repoll) && recv.poll_ready(cx);
         if self.recv.values_mut().fold(false, |more, recv| has_more(recv) | more) {
             self.notify.notify();
         }
@@ -290,13 +290,18 @@ struct Recv<R> {
     end: Option<StreamError>,
     /// `read` returned `end`
     end_read: bool,
-    /// `read` took data since the last cycle ended
-    progressed: bool,
+    /// polled again when the cycle ends: new, or `read` took data since the last cycle ended
+    repoll: bool,
 }
 
 impl<R: RecvStream> Recv<R> {
     fn new(stream: Option<R>) -> Self {
-        Self { stream, chunk: Bytes::new(), end: None, end_read: false, progressed: false }
+        Self { stream, chunk: Bytes::new(), end: None, end_read: false, repoll: true }
+    }
+
+    fn attach(&mut self, stream: R) {
+        self.stream = Some(stream);
+        self.repoll = true;
     }
 
     /// Polls unless something is buffered, true if `read` returns something.
@@ -325,7 +330,7 @@ impl<R: RecvStream> Recv<R> {
         }
         let n = self.chunk.len().min(buf.len());
         self.chunk.copy_to_slice(&mut buf[..n]);
-        self.progressed = true;
+        self.repoll = true;
         Ok(n)
     }
 }
