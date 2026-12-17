@@ -223,6 +223,7 @@ fn sigusr1_migrate_does_not_stall_local_track_publishing() {
     // new path — same mechanism already relied on elsewhere for path
     // validation; the analysis tooling this bug was found
     // from also keys off these frame types).
+    // TODO rarely no path_challenge/path_response in the qlog under full test load, cause unknown
     let events = qlog_events(qlog_dir.path());
     let migration_attempted = events.iter().any(|v| {
         v.get("data")
