@@ -50,7 +50,7 @@ fn quic_config() -> (quiche::Config, quiche::Config) {
 #[test]
 fn handshake() {
     let _ = env_logger::builder().filter(None, LevelFilter::Info).format_timestamp_nanos().try_init();
-    let server_socket = Socket::bind("127.0.0.0:0").unwrap();
+    let server_socket = Socket::bind("127.0.0.1:0").unwrap();
     let server_addr = server_socket.local_addr;
     let (mut client_quic_config, server_quic_config) = quic_config();
     // run client
@@ -61,7 +61,7 @@ fn handshake() {
             track_alias: Option<TrackAlias>,
             recv_obj_count: usize,
         }
-        let socket = Socket::bind("127.0.0.0:0").unwrap();
+        let socket = Socket::bind("127.0.0.1:0").unwrap();
         let mut r = Runner::new(
             {
                 runner::Config::<AppData, (), ()> {
