@@ -145,7 +145,7 @@ fn sigusr1_unpub_withdraws_announced_namespace_observable_via_qlog() {
 fn sigusr1_migrate_does_not_stall_local_track_publishing() {
     let _signals = signal_lock();
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     let port = free_udp_port();
     let (pub_r, pub_w) = make_pipe();
@@ -175,25 +175,27 @@ fn sigusr1_migrate_does_not_stall_local_track_publishing() {
     let (sub_thread, sub_stop) = node::run_stoppable(sub_args);
     sub_stop.wait_subscribed(&track);
 
-    // Continuously publish one line every 2ms from a background thread,
+    // Continuously publish a line every 2ms or so (macOS sleeps longer) from a background thread,
     // straddling the migration trigger below — matching the testbed's
     // `while true; do ...; sleep N; done > fifo` line-rate publish pattern,
     // as opposed to the single write-then-close every other test here uses.
     let keep_writing = Arc::new(AtomicBool::new(true));
+    let last_written = Arc::new(AtomicU64::new(0));
     let writer = {
-        let keep_writing = keep_writing.clone();
+        let (keep_writing, last_written) = (keep_writing.clone(), last_written.clone());
         std::thread::spawn(move || {
             let mut n: u64 = 0;
             while keep_writing.load(Ordering::Relaxed) {
                 let line = format!("line-{n}\n");
                 unsafe { libc::write(pub_w, line.as_ptr() as *const _, line.len()) };
+                last_written.store(n, Ordering::Relaxed);
                 n += 1;
                 std::thread::sleep(Duration::from_millis(2));
             }
         })
     };
 
-    // Let a healthy pre-migration baseline establish (~150 lines at 2ms/line).
+    // Let a healthy pre-migration baseline establish.
     std::thread::sleep(Duration::from_millis(300));
 
     raise(libc::SIGUSR1); // SigAction::Migrate
@@ -201,8 +203,10 @@ fn sigusr1_migrate_does_not_stall_local_track_publishing() {
     // Give the migrated path time to validate and, critically, time for
     // publishing to resume afterward if it's going to (this is generous:
     // in the original testbed run the stall was permanent for the rest of
-    // a 10s run, not just briefly delayed).
-    std::thread::sleep(Duration::from_millis(1500));
+    // a 10s run, not just briefly delayed). The line written a second after the migration must arrive.
+    std::thread::sleep(Duration::from_millis(1000));
+    let written_after_migration = last_written.load(Ordering::Relaxed);
+    std::thread::sleep(Duration::from_millis(500));
 
     keep_writing.store(false, Ordering::Relaxed);
     writer.join().unwrap();
@@ -232,19 +236,17 @@ fn sigusr1_migrate_does_not_stall_local_track_publishing() {
     });
     assert!(migration_attempted, "no path_challenge/path_response frame observed in qlog after SIGUSR1 with SigAction::Migrate");
 
-    // The actual regression check: the subscriber must have kept receiving
-    // objects well after migration, not just the pre-migration baseline.
-    // At 2ms/line, line-400 was written ~800ms after the migration trigger
-    // — comfortably past both path validation and the ~150 lines produced
-    // before migration — so seeing it proves publishing survived the
-    // migration rather than stalling shortly afterward.
+    // The actual regression check: the subscriber must have kept receiving objects well after migration, not just the
+    // pre-migration baseline: the line written a second after the trigger, past path validation, proves publishing
+    // survived the migration rather than stalling shortly afterward. Counted, not derived from the line rate, which
+    // depends on how precisely the system sleeps.
     let received = std::fs::read_to_string(&out_path).unwrap();
     let max_received_n = received
         .lines()
         .filter_map(|l| l.strip_prefix("line-").and_then(|n| n.parse::<u64>().ok()))
         .max();
     assert!(
-        max_received_n.is_some_and(|n| n >= 400),
-        "publishing stalled after migration: highest line received was {max_received_n:?}, expected >= 400"
+        max_received_n.is_some_and(|n| n >= written_after_migration),
+        "publishing stalled after migration: highest line received was {max_received_n:?}, expected >= {written_after_migration}"
     );
 }
